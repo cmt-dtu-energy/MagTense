@@ -340,6 +340,7 @@ include "mkl_dfti.f90"
     integer,parameter :: MicroMagExchInterpnExtended=1,MicroMagExchInterpnCompact=2
     integer,parameter :: useCudaTrue=1,useCudaFalse=0
     integer,parameter :: DemagApproximationNothing=1,DemagApproximationThreshold=2,DemagApproximationFFTThreshold=3,DemagApproximationThresholdFraction=4,DemagApproximationFFTThresholdFraction=5
+    integer,parameter :: DemagApproximationConvolution=6 !> Uniform grid only: FFT convolution with the Newell tensor (DemagConvolution), no dense tensor is stored
     integer,parameter :: DemagTensorReturnNot=1,DemagTensorReturnMemory=2
     !!@todo Do NOT have useCVODETrue/-False variables both here and in IntegrationDataTypes.
     integer,parameter :: useCVODETrue=1,useCVODEFalse=0

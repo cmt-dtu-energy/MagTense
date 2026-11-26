@@ -20,6 +20,7 @@
     use UTIL_CALL
     use UTIL_MICROMAG
     use DemagAuxFunctions
+    use DemagConvolution
     use DemagFieldGetSolution
     use FortranCuda
     !use, intrinsic :: omp_lib
@@ -47,6 +48,7 @@
     real(DP),dimension(:),allocatable :: HeffX,HeffY,HeffZ      !>Effective fields
     real(DP),dimension(:),allocatable :: HeffX2,HeffY2,HeffZ2      !>Effective fields
     real(DP),dimension(:),allocatable :: gb_cellVol             !>Cell volumes [m^3], filled on first use by computeEnergies
+    type(DemagConvolutionPlan) :: gb_demagConv                  !>FFT kernel of the demag convolution (DemagApproximationConvolution only)
     integer :: n_feval_count = 0                                !>Effective-field evaluations since the last reset (see relaxAtField)
     !>History of the secant predictor (min_predictor): the two most recent converged equilibria and
     !>the applied fields they were found at. pred_n counts how many of the two slots are filled.
@@ -58,7 +60,7 @@
     real(DP),parameter :: pred_ratio_max = 2.0_DP               !>Largest field-step ratio the extrapolation is taken at
     real(DP),parameter :: pred_dm_max = 0.5_DP                  !>Largest per-cell displacement |dm| the extrapolation is taken at
 
-    private :: gb_solution,gb_problem,crossX,crossY,crossZ,HeffX,HeffY,HeffZ,HeffX2,HeffY2,HeffZ2,gb_cellVol,n_feval_count
+    private :: gb_solution,gb_problem,crossX,crossY,crossZ,HeffX,HeffY,HeffZ,HeffX2,HeffY2,HeffZ2,gb_cellVol,gb_demagConv,n_feval_count
     private :: pred_m1,pred_m2,pred_H1,pred_H2,pred_n,pred_tau,pred_u,pred_ratio_max,pred_dm_max
 
     contains
@@ -110,6 +112,7 @@
     !end of this routine, so release any module work arrays it left behind before starting
     if ( allocated(crossX) ) deallocate( crossX, crossY, crossZ, HeffX, HeffY, HeffZ, HeffX2, HeffY2, HeffZ2 )
     if ( allocated(gb_cellVol) ) deallocate( gb_cellVol )
+    call freeDemagConvolution( gb_demagConv ) ! edit by Juliane, jbjbu@dtu.dk
 
     !Calculate the local scaled coefficients for the LLG equation
     !"J" : exchange term
@@ -475,6 +478,9 @@
     !The cell volumes are cached by computeEnergies for the grid of this solve; the next solve in the
     !same process may use another grid
     if ( allocated(gb_cellVol) ) deallocate( gb_cellVol )
+
+    !The FFT kernel of the demag convolution, if one was built
+    call freeDemagConvolution( gb_demagConv ) ! edit by Juliane, jbjbu@dtu.dk
 
     #if USE_CUDA
       if ( gb_problem%useCuda .eq. useCudaTrue ) then
@@ -1852,6 +1858,7 @@ end subroutine updateDemagfieldFMM
     real(SP) :: pref,alpha,beta
     complex(kind=4) :: alpha_c, beta_c
     real(SP), dimension(:), allocatable :: temp, mx, my, mz
+    real(DP), dimension(:), allocatable :: Hx, Hy, Hz   !> Demag field of the convolution, in double precision
     character*(100) :: prog_str
     integer, save :: itimer = 0
 
@@ -1906,7 +1913,15 @@ end subroutine updateDemagfieldFMM
             call cudaMatrVecMult_sparse( solution%Mx_s, solution%My_s, solution%Mz_s, solution%HmX, solution%HmY, solution%HmZ, pref )
 #endif
         endif
-        
+    elseif ( problem%demag_approximation .eq. DemagApproximationConvolution ) then ! edit by Juliane, jbjbudtu.dk
+        !FFT convolution on the uniform grid (DemagConvolution). The dense path scales the tensor
+        !columns by Ms; here the magnetization of each cell, Ms*m, is passed instead, in double precision
+        allocate( Hx(ntot), Hy(ntot), Hz(ntot) )
+        call applyDemagConvolution( gb_demagConv, problem%Ms * solution%Mx, problem%Ms * solution%My, problem%Ms * solution%Mz, Hx, Hy, Hz )
+        solution%HmX = real( Hx, SP )
+        solution%HmY = real( Hy, SP )
+        solution%HmZ = real( Hz, SP )
+        deallocate( Hx, Hy, Hz )
     elseif ( ( problem%demag_approximation .eq. DemagApproximationFFTThreshold ) .or. ( problem%demag_approximation .eq. DemagApproximationFFTThresholdFraction ) ) then
 
         if ( problem%useCuda .eq. useCudaFalse ) then
@@ -2102,6 +2117,9 @@ end subroutine updateDemagfieldFMM
         !Refuse a macrogeometry whose copies overlap before any tensor is built
         call checkMacrogeometrySpacing( problem )
 
+        !Refuse settings the FFT demag convolution does not support, before anything is built
+        if ( problem%demag_approximation .eq. DemagApproximationConvolution ) call checkDemagConvolutionInput( problem ) ! edit by Juliane, jbjbu@dtu.dk
+
         !Demagnetization tensor matrix
 #if USE_FMM3D
         !------------- build neighbour demag tensor -------------------------------------------------------------------
@@ -2178,6 +2196,50 @@ end subroutine updateDemagfieldFMM
 
     end subroutine checkMacrogeometrySpacing
     
+    !>-----------------------------------------
+    !> @author Juliane Bjørn Budde, jbjbu@dtu.dk, DTU, 2026
+    !> @brief
+    !> Stops on settings that FFT demag convolution (DemagApproximationConvolution) does not support.
+    !> Convolution relies on the translation invariance of a uniform grid, currently only runs on CPU,
+    !> does not yet include the periodic copies of the macrogeometry and stores no dense demag tensor
+    !> that would be written to or read from disk.
+    !> Always uses the cell-averaged (Newell, DOI: 10.1029/93JB00694) tensor
+    !> @param[in] problem the struct containing the problem.
+    !---------------------------------------------------------------------------
+    subroutine checkDemagConvolutionInput( problem )
+    type(MicroMagProblem),intent(in) :: problem ! Problem data structure
+
+    if ( problem%grid%gridType .ne. gridTypeUniform ) then 
+        call displayGUIMessage( 'MagTense: the convolution demag approximation needs a uniform grid' )
+        call abortMagTense( 'checkDemagConvolutionInput: convolution needs a uniform grid' )
+    endif
+    if ( problem%useCuda .eq. useCudaTrue ) then
+        call displayGUIMessage( 'MagTense: the convolution demag approximation is not currently available with CUDA' )
+        call abortMagTense( 'checkDemagConvolutionInput: convolution is not available with CUDA' )
+    endif
+    if ( .not. all( problem%macrogrid%n_macro .eq. 0 ) ) then
+        call displayGUIMessage( 'MagTense: the convolution demag approximation does not currently include' )
+        call displayGUIMessage( 'MagTense: the periodic copies of the macrogeometry (n_macro)' )
+        call abortMagTense( 'checkDemagConvolutionInput: convolution does not support n_macro' )
+    endif
+    if ( problem%demagTensorReturnState .gt. DemagTensorReturnMemory .or. &
+         problem%demagTensorLoadState .gt. DemagTensorReturnMemory ) then
+        call displayGUIMessage( 'MagTense: the convolution demag approximation stores no demag tensor' )
+        call displayGUIMessage( 'MagTense: that can be written to or read from disk' )
+        call abortMagTense( 'checkDemagConvolutionInput: convolution has no tensor file' )
+    endif
+#if USE_FMM3D
+    if ( problem%use_fmm ) then
+        call displayGUIMessage( 'MagTense: the convolution demag approximation cannot currently be combined with use_fmm' )
+        call abortMagTense( 'checkDemagConvolutionInput: convolution and FMM both selected' )
+    endif
+#endif
+    if ( problem%useAvgN .ne. useAvgNTrue ) then
+        call displayGUIMessage( 'MagTense: the convolution demag approximation always uses the' )
+        call displayGUIMessage( 'MagTense: cell-averaged tensor, so useAvgN = 0 is ignored' )
+    endif
+
+    end subroutine checkDemagConvolutionInput
     
     !>-----------------------------------------
     !> @author Kaspar K. Nielsen, kasparkn@gmail.com, DTU, 2019
@@ -2295,6 +2357,15 @@ end subroutine updateDemagfieldFMM
     !Macrogeometry info (added by F. Durhuus)
     n_macro = problem%macrogrid%n_macro
     shiftVec = problem%macrogrid%shiftVec
+
+    !The FFT convolution keeps only the transformed tensor of every cell offset (DemagConvolution)
+    !and none of the dense matrices below. Ms is applied to M in updateDemagfield instead.
+    if ( problem%demag_approximation .eq. DemagApproximationConvolution ) then ! edit by Juliane, jbjbu@dtu.dk
+        call initDemagConvolution( gb_demagConv, (/ nx, ny, nz /), &
+            (/ problem%grid%dx, problem%grid%dy, problem%grid%dz /) )
+        call trace%end( "ComputeDemagfieldTensor", itimer=itimer, verbose=1 )
+        return
+    endif
 
     !Demag tensor components
     allocate( problem%Kxx(ntot,ntot), problem%Kxy(ntot,ntot), problem%Kxz(ntot,ntot) )

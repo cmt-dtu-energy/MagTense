@@ -47,6 +47,7 @@ def std_prob_4(
     cuda: bool = True,
     cvode: bool = False,
     use_avgn: bool = True,
+    demag_approx: str | None = None,
     plotting: bool = True,
     figpath: Path | None = None,
 ) -> tuple[list[float], list[float]]:
@@ -61,6 +62,9 @@ def std_prob_4(
         cvode: use CVODE for the numerical time evolution.
         use_avgn: use the averaged prism tensor for the demag field.
         plotting: show (or save, with figpath) the starting state and the comparison with mumag.
+        demag_approx: How the demagnetization field is computed. None uses the dense tensor.
+            'convolution' uses an FFT convolution with the cell-averaged (Newell) demag tensor:
+            uniform grid only, no dense tensor, no CUDA, no n_macro copies. Reduces memory usage and time.
         figpath: directory to save the figures in. None shows them interactively.
 
     Returns:
@@ -108,6 +112,7 @@ def std_prob_4(
         cuda=cuda,
         cvode=cvode,
         useavgn=use_avgn,
+        demag_approx=demag_approx,
     )
     h_ext = np.array([1, 1, 1]) / mu0
 
@@ -159,6 +164,7 @@ def std_prob_4(
         cuda=cuda,
         cvode=cvode,
         useavgn=use_avgn,
+        demag_approx=demag_approx,
         **exch_kwargs,
     )
 

@@ -205,6 +205,7 @@
 		<Filter Name="Source Files" Filter="f90;for;f;fpp;ftn;def;odl;idl">
 			<File RelativePath=".\ComputeDifferentialOperatorsFromMesh.f90"/>
 			<File RelativePath=".\DemagAuxFunctions.f90"/>
+			<File RelativePath=".\DemagConvolution.f90"/>
 			<File RelativePath=".\fmm3d_tree_mod.f90">
 			</File>
 			<File RelativePath=".\fmm_nbor_tensor_mod.f90">
