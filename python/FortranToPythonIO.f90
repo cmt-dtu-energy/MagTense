@@ -532,7 +532,10 @@ module FortranToPythonIO
         useCDFMM, cdfmm_order, cdfmm_depth, cdfmm_basis, cdfmm_precision, &
         cdfmm_tree, cdfmm_capacity, cdfmm_max_depth, cdfmm_root, &
         log_dir,timer_log_file, trace_log_file, window_enabled, window_interval, trace_enabled, flush_each, trace_verbose, timer_enabled, useDemag, rng_seed, &
-        n_phase, phase_id, A_int, &
+        n_phase, phase_id, A_int, dmi_D, dmi_n, dmi_D_bulk, &
+        sot_J, sot_theta, sot_xi, sot_tF, sot_n, sot_nt, sot_profile, sot_sigma, &
+        stt_J, stt_P, stt_beta, stt_nt, stt_profile, &
+        slonc_J, slonc_fixed, slonc_P, slonc_lambda, slonc_epsp, slonc_d, slonc_nt, slonc_prof, &
         E_out, n_feval, min_iter, min_torque, min_status, min_eig, Hext_acc )
 
         !nt_Hext is the number of rows in the Hext array; nt_Hext_out is the third extent of the
@@ -580,6 +583,35 @@ module FortranToPythonIO
         integer(4),intent(in) :: n_phase
         integer(4),dimension(ntot),intent(in) :: phase_id
         real(8),dimension(n_phase,n_phase),intent(in) :: A_int
+        !> Interfacial DMI: constant per cell [J/m^2] (all 0 disables it) and interface normal, see MicroMagProblem
+        real(8),dimension(ntot),intent(in) :: dmi_D
+        real(8),dimension(3),intent(in) :: dmi_n
+        !> Bulk DMI constant per cell [J/m^2], energy density dmi_D_bulk m . curl m (all 0 disables it)
+        real(8),dimension(ntot),intent(in) :: dmi_D_bulk
+        !> Spin-orbit torque, see MicroMagProblem: current density in the heavy metal next to each
+        !> cell [A/m^2], spin Hall angle, field-like fraction, layer thickness [m], normal from the
+        !> heavy metal into the ferromagnet, and the time profile (time [s], factor on J)
+        integer(4),intent(in) :: sot_nt
+        real(8),dimension(ntot,3),intent(in) :: sot_J
+        real(8),intent(in) :: sot_theta, sot_xi, sot_tF
+        real(8),dimension(3),intent(in) :: sot_n
+        real(8),dimension(sot_nt,2),intent(in) :: sot_profile
+        !> optional polarisation per cell; all zero: sigma = sot_n x J / |J|
+        real(8),dimension(ntot,3),intent(in) :: sot_sigma
+        !> Zhang-Li spin-transfer torque: current density in each cell [A/m^2], polarization,
+        !> non-adiabaticity and the time profile (time, factor) of the current
+        integer(4),intent(in) :: stt_nt
+        real(8),dimension(ntot,3),intent(in) :: stt_J
+        real(8),intent(in) :: stt_P, stt_beta
+        real(8),dimension(stt_nt,2),intent(in) :: stt_profile
+        !> Slonczewski spin-transfer torque: current density through each cell [A/m^2], fixed-layer
+        !> direction per cell, polarization, Lambda, eps', free layer thickness [m] and the time
+        !> profile (time, factor) of the current
+        integer(4),intent(in) :: slonc_nt
+        real(8),dimension(ntot),intent(in) :: slonc_J
+        real(8),dimension(ntot,3),intent(in) :: slonc_fixed
+        real(8),intent(in) :: slonc_P, slonc_lambda, slonc_epsp, slonc_d
+        real(8),dimension(slonc_nt,2),intent(in) :: slonc_prof
         real(8),dimension(ntot,6,3),intent(in) :: K0_arr
         real(8),dimension(ntot,3,3),intent(in):: CrysAxis
         character*256,intent(in) :: N_file_in, N_file_out
@@ -602,7 +634,7 @@ module FortranToPythonIO
         !> and the relaxation diagnostics per applied field: field evaluations spent, minimizer
         !> iterations, final max relative torque and status (-1 LL integration, 0 converged, 1 converged
         !> after an LL fallback, 2 not converged)
-        real(8),dimension(nt,nt_Hext_out,4),intent(out) :: E_out
+        real(8),dimension(nt,nt_Hext_out,5),intent(out) :: E_out
         integer(4),dimension(nt_Hext_out),intent(out) :: n_feval, min_iter, min_status
         real(8),dimension(nt_Hext_out),intent(out) :: min_torque, min_eig
         integer :: n_copy
@@ -671,6 +703,46 @@ module FortranToPythonIO
             passExch, exch_ncols, CrysAxis, K0_arr, K1, K2, n_phase, phase_id, A_int, problem, dummy_run, &
             use_cdfmm, cdfmm_order, cdfmm_depth, cdfmm_basis, cdfmm_precision, &
             useDemag, rng_seed)
+
+        if ( allocated(problem%dmi_D) ) deallocate( problem%dmi_D )
+        if ( allocated(problem%dmi_D_bulk) ) deallocate( problem%dmi_D_bulk )
+        allocate( problem%dmi_D(ntot), problem%dmi_D_bulk(ntot) )
+        problem%dmi_D = dmi_D
+        problem%dmi_n = dmi_n
+        problem%dmi_D_bulk = dmi_D_bulk
+
+        if ( allocated(problem%sot_J) ) deallocate( problem%sot_J )
+        if ( allocated(problem%sot_profile) ) deallocate( problem%sot_profile )
+        allocate( problem%sot_J(ntot,3), problem%sot_profile(sot_nt,2) )
+        problem%sot_J = sot_J
+        problem%sot_profile = sot_profile
+        problem%sot_theta = sot_theta
+        problem%sot_xi = sot_xi
+        problem%sot_tF = sot_tF
+        problem%sot_n = sot_n
+        if ( allocated(problem%sot_sigma) ) deallocate( problem%sot_sigma )
+        allocate( problem%sot_sigma(ntot,3) )
+        problem%sot_sigma = sot_sigma
+
+        if ( allocated(problem%stt_J) ) deallocate( problem%stt_J )
+        if ( allocated(problem%stt_profile) ) deallocate( problem%stt_profile )
+        allocate( problem%stt_J(ntot,3), problem%stt_profile(stt_nt,2) )
+        problem%stt_J = stt_J
+        problem%stt_profile = stt_profile
+        problem%stt_P = stt_P
+        problem%stt_beta = stt_beta
+
+        if ( allocated(problem%slonc_J) ) deallocate( problem%slonc_J )
+        if ( allocated(problem%slonc_fixed) ) deallocate( problem%slonc_fixed )
+        if ( allocated(problem%slonc_prof) ) deallocate( problem%slonc_prof )
+        allocate( problem%slonc_J(ntot), problem%slonc_fixed(ntot,3), problem%slonc_prof(slonc_nt,2) )
+        problem%slonc_J = slonc_J
+        problem%slonc_fixed = slonc_fixed
+        problem%slonc_prof = slonc_prof
+        problem%slonc_P = slonc_P
+        problem%slonc_lambda = slonc_lambda
+        problem%slonc_epsp = slonc_epsp
+        problem%slonc_d = slonc_d
 
         problem%cdfmm_tree = cdfmm_tree
         problem%cdfmm_capacity = cdfmm_capacity

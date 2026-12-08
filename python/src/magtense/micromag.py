@@ -50,9 +50,12 @@ class MicromagProblem:
         K1, K2: Cubic anisotropy constants [J/m^3], used together with CrysAxis.
         K0_arr: General anisotropy expansion [J/m^3], an (ntot, 6, 3) array.
         CrysAxis: Local crystal coordinate system, an (ntot, 3, 3) array.
-        alpha: Dampening constant [m/(A*s)]. Product of Gilbert damping and precession parameter.
+        alpha: Damping constant of the Landau-Lifshitz equation
+               dm/dt = -gamma m x H - alpha m x (m x H) [m/(A*s)]. For a Gilbert damping
+               alpha_G and gyromagnetic ratio gamma0: alpha_G * gamma0 / (1 + alpha_G**2).
         T: Temperature [K] ('temp' in fortran part)
-        gamma: Gyromagnetic factor [m/(A*s)].
+        gamma: Precession constant of the same equation [m/(A*s)]. For LLG parameters:
+               gamma0 / (1 + alpha_G**2), so alpha / gamma = alpha_G.
         nt_conv:
         conv_tol: The convergence tolerance, which is the maximum change in
                   magnetization between two timesteps.
@@ -65,7 +68,8 @@ class MicromagProblem:
         exch_nval: Number of values in the exchange operator matrix.
         exch_nrow: Number of rows in the exchange operator matrix.
         exch_meth: Exchange operator of an unstructured grid ('tetrahedron', 'unstructuredPrisms').
-            'cellhessian' (the default there) fits a quadratic around every cell centroid over
+            The default there is 'sushi', described below.
+            'cellhessian' fits a quadratic around every cell centroid over
             its neighbours (cells sharing a node, or touching prisms) and takes the trace of the
             fitted Hessian; free surfaces are imposed in the fit, periodic coupling only along
             exchPBC. It is consistent on irregular, graded and refined meshes. The previous
@@ -81,8 +85,10 @@ class MicromagProblem:
             second order and below that of 'cellhessian' on all meshes tested; its pointwise
             residual does not converge on irregular meshes (as for finite volumes in general).
             Free surfaces are natural (homogeneous Neumann), periodic only along exchPBC; every
-            cell uses its own A (interface exchange values are not used). ~30-60 entries per
-            row on tetrahedra, ~10-60 on prisms.
+            cell uses its own A, and an interface exchange A_int (set_interface_exchange) is the
+            stiffness of the bond between cells of the two materials, as with the other
+            operators (0 decouples them exactly). ~30-60 entries per row on tetrahedra, ~10-60
+            on prisms. It is the operator the DMI needs.
         filename:
         cuda: Optional GPU support via CUDA.
         cvode:
@@ -135,6 +141,65 @@ class MicromagProblem:
             power of two times the unit. ``False`` keeps the previous behaviour: the bounding
             box of a uniform grid (dip-fmm's original uniform-cuboid plan) and the bounding
             cube of the tiles for the adaptive tree.
+        dmi_D: Interfacial Dzyaloshinskii-Moriya constant [J/m^2], one value for all cells or
+            an array with one value per cell (materials with different D, D = 0 included); 0
+            (default) disables the term. Energy density D [(m.n) div m - (m.grad)(m.n)] with
+            n = dmi_n, the convention of mumax3. Needs a uniform grid, or an unstructured grid
+            ('tetrahedron', 'unstructuredPrisms') with exch_meth='sushi'. The DMI field is part of the returned
+            exchange field; the DMI energy is returned on its own as E_out[..., 4].
+        dmi_n: Interface normal of the interfacial DMI, default [0, 0, 1].
+        dmi_D_bulk: Bulk Dzyaloshinskii-Moriya constant [J/m^2], one value or one per cell; 0
+            (default) disables the term. Energy density D m . curl m. Same requirements and
+            outputs as dmi_D; the two can be combined.
+        sot_J: Spin-orbit torque: current density [A/m^2] in the heavy metal next to each cell,
+            one vector for all cells or an array (ntot, 3); cells with J = 0 feel no torque.
+            The torque enters as the field H_D (m x sigma) + sot_xi H_D sigma with
+            H_D = hbar sot_theta |J| / (2 e mu0 Ms sot_tF) and sigma = sot_n x J / |J|: the
+            damping-like term turns m towards sigma for sot_theta > 0. Not the gradient of an
+            energy, so it is not in the returned fields or energies, and solver='explicit'
+            (the energy minimizer) refuses it; use 'dynamic' or 'explicit_ll'.
+            set_sot_surface_current puts the current on the cells of one surface only.
+        sot_theta: Spin Hall angle; 0 (default) disables the torque.
+        sot_xi: Field-like torque as a fraction of the damping-like one, default 0.
+        sot_tF: Thickness [m] of the ferromagnetic layer the torque is spread over.
+        sot_n: Unit normal from the heavy metal into the ferromagnet, default [0, 0, 1].
+        sot_profile: Array (nt, 2) of time [s] and a factor on sot_J, interpolated linearly by
+            the dynamic solver; None (default) is a constant factor 1.
+        sot_sigma: Optional spin polarisation, one vector for all cells or an array (ntot, 3).
+            When given, sigma = sot_sigma / |sot_sigma| and H_D uses |sot_J| only: sot_n and the
+            direction of sot_J are not used. This follows any sign convention of the literature
+            directly. None (default) keeps sigma = sot_n x J / |J|. A cell with a current and a
+            zero sot_sigma stops the solver.
+        stt_J: Zhang-Li spin-transfer torque: current density [A/m^2] flowing in each cell of the
+            ferromagnet, one vector for all cells or an array (ntot, 3). In the Gilbert form of
+            the equation of motion the torque is -(u . grad) m + stt_beta m x (u . grad) m with
+            u = -stt_P mu_B J / (e Ms (1 + stt_beta^2)), e > 0: u is along the electron flow,
+            opposite to J, and a domain wall moves along u. Works on all grid types and with any
+            exchange operator. Not the gradient of an energy, so it is not in the returned
+            fields or energies, and solver='explicit' (the energy minimizer) refuses it; use
+            'dynamic' or 'explicit_ll'. Needs gamma > 0.
+        stt_P: Spin polarization of the current; 0 (default) disables the torque.
+        stt_beta: Non-adiabaticity beta, default 0.
+        stt_profile: Array (nt, 2) of time [s] and a factor on stt_J, interpolated linearly by
+            the dynamic solver; None (default) is a constant factor 1.
+        slonc_J: Slonczewski spin-transfer torque: current density [A/m^2] flowing through the
+            layers of a spin valve or tunnel junction, one value for all cells or one per cell.
+            Positive when electrons flow from the fixed layer into the free layer, which turns
+            m towards slonc_fixed. In the Gilbert form of the equation of motion the torque is
+            gamma0 b_J [eps m x (p x m) + slonc_epsp p x m], b_J = hbar J / (e mu0 Ms slonc_d),
+            eps = slonc_P L^2 / ((L^2 + 1) + (L^2 - 1) m . p), L = slonc_lambda, the torque of
+            mumax3 (J_z > 0 with the fixed layer on top). Not the gradient of an energy, so it
+            is not in the returned fields or energies, and solver='explicit' (the energy
+            minimizer) refuses it; use 'dynamic' or 'explicit_ll'.
+        slonc_fixed: Magnetization direction p of the fixed layer, one vector or an array
+            (ntot, 3); normalised by the solver.
+        slonc_P: Spin polarization P; 0 (default) disables the torque.
+        slonc_lambda: Slonczewski asymmetry parameter Lambda > 0, default 1 (no dependence on
+            the angle between m and p).
+        slonc_epsp: Secondary spin-torque parameter eps' (field-like torque), default 0.
+        slonc_d: Thickness [m] of the free layer; required with the torque.
+        slonc_prof: Array (nt, 2) of time [s] and a factor on slonc_J, interpolated linearly by
+            the dynamic solver; None (default) is a constant factor 1.
         min_tol: Minimizer convergence criterion: the largest torque max_i |m_i x H_i| over the
             cells, divided by max(Ms), must fall below this.
         min_maxiter: Iteration cap of one minimizer descent, extended up to four times while
@@ -168,8 +233,8 @@ class MicromagProblem:
             False (plain Barzilai-Borwein steps).
 
     After a run the following diagnostics are available as attributes:
-        E_out: (nt, nt_h_ext, 4) energies [J] in the order exchange, external, demagnetization,
-            anisotropy. Filled at every output time when usereturnhall is set, otherwise only at
+        E_out: (nt, nt_h_ext, 5) energies [J] in the order exchange, external, demagnetization,
+            anisotropy, DMI. Filled at every output time when usereturnhall is set, otherwise only at
             the last output time (the other entries are zero).
         n_feval: (nt_h_ext,) number of effective-field evaluations spent relaxing at each field.
         min_iter: (nt_h_ext,) minimizer iterations at each field (0 for the LL solver).
@@ -255,6 +320,27 @@ class MicromagProblem:
             cdfmm_align: bool = True,
             phase_id: np.ndarray | None = None,
             A_int: np.ndarray | None = None,
+            dmi_D: float | np.ndarray = 0.0,
+            dmi_n: list | np.ndarray | None = None,
+            dmi_D_bulk: float | np.ndarray = 0.0,
+            sot_J: list | np.ndarray | None = None,
+            sot_theta: float = 0.0,
+            sot_xi: float = 0.0,
+            sot_tF: float = 0.0,
+            sot_n: list | np.ndarray | None = None,
+            sot_profile: np.ndarray | None = None,
+            sot_sigma: list | np.ndarray | None = None,
+            stt_J: list | np.ndarray | None = None,
+            stt_P: float = 0.0,
+            stt_beta: float = 0.0,
+            stt_profile: np.ndarray | None = None,
+            slonc_J: float | list | np.ndarray | None = None,
+            slonc_fixed: list | np.ndarray | None = None,
+            slonc_P: float = 0.0,
+            slonc_lambda: float = 1.0,
+            slonc_epsp: float = 0.0,
+            slonc_d: float = 0.0,
+            slonc_prof: np.ndarray | None = None,
             min_tol: float = 1e-5,
             min_maxiter: int = 10000,
             min_maxrot: float = 0.3,
@@ -274,11 +360,11 @@ class MicromagProblem:
         self.exch_nrow = exch_nrow
         self.exch_ncols = exch_ncols
         self.exch_intpn = exch_intpn
-        # The cell Hessian operator is the default on unstructured grids (tetrahedra and prisms):
-        # the face-based Direct Laplacian is only consistent on regular axis-aligned grids. A
-        # uniform grid uses its own finite-difference stencil whatever exch_meth says.
+        # The symmetric operator is the default on unstructured grids (tetrahedra and prisms): its
+        # field is exactly minus the gradient of a discrete energy and it is the one the DMI needs.
+        # A uniform grid uses its own finite-difference stencil whatever exch_meth says.
         if exch_meth is None:
-            exch_meth = "cellhessian" if grid_type in ("tetrahedron", "unstructuredPrisms") \
+            exch_meth = "sushi" if grid_type in ("tetrahedron", "unstructuredPrisms") \
                 else "directlaplacianneumann"
         self.exch_meth = exch_meth
         self.exch_weigh = exch_weigh
@@ -345,6 +431,40 @@ class MicromagProblem:
         # Set material parameters
         self.A0 = A0
         self.set_interface_exchange(phase_id, A_int)
+        # Interfacial DMI, energy density D [(m.n) div m - (m.grad)(m.n)] with n = dmi_n (default
+        # z). D in J/m^2, one value or one per cell; 0 disables it. Needs a uniform grid, or an
+        # unstructured grid with exch_meth="sushi". The field is part of the returned exchange field and energy.
+        # dmi_D_bulk: bulk DMI, energy density D m . curl m, same units and requirements.
+        # Both take one value or one value per cell (see _dmi_per_cell).
+        self.dmi_D = dmi_D
+        self.dmi_D_bulk = dmi_D_bulk
+        self.dmi_n = np.asfortranarray(
+            [0.0, 0.0, 1.0] if dmi_n is None else dmi_n, dtype=np.float64
+        ).reshape(3)
+        # Spin-orbit torque, see the docstring; sot_J is one vector or one per cell.
+        self.sot_J = sot_J
+        self.sot_theta = float(sot_theta)
+        self.sot_xi = float(sot_xi)
+        self.sot_tF = float(sot_tF)
+        self.sot_n = np.asfortranarray(
+            [0.0, 0.0, 1.0] if sot_n is None else sot_n, dtype=np.float64
+        ).reshape(3)
+        self.sot_profile = sot_profile
+        self.sot_sigma = sot_sigma
+        # Zhang-Li spin-transfer torque, see the docstring; stt_J is one vector or one per cell.
+        self.stt_J = stt_J
+        self.stt_P = float(stt_P)
+        self.stt_beta = float(stt_beta)
+        self.stt_profile = stt_profile
+        # Slonczewski spin-transfer torque, see the docstring; slonc_J is one value or one per
+        # cell, slonc_fixed one vector or one per cell.
+        self.slonc_J = slonc_J
+        self.slonc_fixed = slonc_fixed
+        self.slonc_P = float(slonc_P)
+        self.slonc_lambda = float(slonc_lambda)
+        self.slonc_epsp = float(slonc_epsp)
+        self.slonc_d = float(slonc_d)
+        self.slonc_prof = slonc_prof
         self.Ms = Ms
         self.K0 = K0
         self.K1 = K1
@@ -833,6 +953,181 @@ class MicromagProblem:
             )
         self._m0[nonzero] /= norm[nonzero, np.newaxis]
 
+    def _dmi_per_cell(self, val, name: str) -> np.ndarray:
+        """A DMI constant, given as one value or one value per cell, as an array per cell."""
+        arr = np.asarray(val, dtype=np.float64).ravel()
+        if arr.size not in (1, self.ntot):
+            raise ValueError(f"{name} must be one value or one value per cell ({self.ntot}), got {arr.size}")
+        return np.asfortranarray(np.broadcast_to(arr, (self.ntot,)).copy())
+
+    def set_sot_surface_current(self, J, n=(0.0, 0.0, 1.0), t_F=None, tol=1e-6) -> dict:
+        """Spin-orbit torque from a heavy metal on one flat surface of the magnet: sets sot_J,
+        sot_n and sot_tF so that only the cells at that surface feel the torque, and so that the
+        torque per unit area of the interface is hbar sot_theta |J| / (2 e) whatever the mesh.
+
+        The interface is the plane surface of the grid facing -n (n points from the heavy metal
+        into the magnet): the first layer of a uniform grid, the prisms with a face in that
+        plane, the tetrahedra with a face in it. Cell i with interface area A_i and volume V_i
+        gets J_i = J t_F A_i / V_i. On a layer of equal prisms of thickness h and with the
+        default t_F = h that is J itself; a tetrahedron standing on the interface gets three
+        times the J of a prism of its height, because it has a third of the volume per area.
+
+        A torque spread evenly through a film needs no helper: sot_J = J in every cell and
+        sot_tF the thickness of the film.
+
+        Args:
+            J: Current density in the heavy metal [A/m^2], one vector, in the plane of the interface.
+            n: Normal from the heavy metal into the magnet. A uniform grid and a prism grid
+                need it along a coordinate axis.
+            t_F: Thickness [m] the torque is referred to (sot_tF). Default: the mean thickness
+                of the layer of interface cells, their volume divided by the interface area.
+            tol: A face is in the interface plane when it is within tol times the cell size
+                (prisms) or the extent of the mesh (tetrahedra) of it.
+
+        Returns:
+            dict with 'cells' (number of interface cells), 'area' (interface area [m^2]), 't_F'
+            and 'effective_thickness' = sum_i |J_i| V_i / (|J| area), which equals t_F.
+        """
+        J = np.asarray(J, dtype=np.float64).reshape(3)
+        n = np.asarray(n, dtype=np.float64).reshape(3)
+        if not np.linalg.norm(n) > 0:
+            raise ValueError("n is zero")
+        n = n / np.linalg.norm(n)
+        if not np.linalg.norm(np.cross(n, J)) > 0:
+            raise ValueError("J has no component in the plane of the interface")
+        vol, area = self._sot_interface_cells(n, tol)
+        at = area > 0
+        if not at.any():
+            raise ValueError("no cell has a face in the interface plane")
+        if t_F is None:
+            t_F = float(vol[at].sum() / area.sum())
+        scale = np.where(at, t_F * area / vol, 0.0)
+        self.sot_J = np.asfortranarray(np.outer(scale, J))
+        self.sot_n = np.asfortranarray(n)
+        self.sot_tF = float(t_F)
+        return {
+            "cells": int(at.sum()),
+            "area": float(area.sum()),
+            "t_F": float(t_F),
+            "effective_thickness": float(np.sum(scale * vol) / area.sum()),
+        }
+
+    def _sot_interface_cells(self, n: np.ndarray, tol: float) -> tuple[np.ndarray, np.ndarray]:
+        """Volume of every cell and the area of its face in the plane surface facing -n (0 for
+        the cells without one)."""
+        if self.grid_type == 2:
+            nod = np.asarray(self.grid_nod, dtype=np.float64)
+            ele = np.asarray(self.grid_ele)[:4, :].T.astype(np.int64) - 1
+            p = nod[ele]
+            vol = np.abs(np.einsum("ij,ij->i", p[:, 1] - p[:, 0],
+                                   np.cross(p[:, 2] - p[:, 0], p[:, 3] - p[:, 0]))) / 6
+            d = nod @ n
+            on = (d - d.min() < tol * np.linalg.norm(nod.max(axis=0) - nod.min(axis=0)))[ele]
+            area = np.zeros(len(ele))
+            for i in np.where(on.sum(axis=1) == 3)[0]:
+                a, b, c = p[i][on[i]]
+                area[i] = 0.5 * np.linalg.norm(np.cross(b - a, c - a))
+            return vol, area
+
+        axis = int(np.argmax(np.abs(n)))
+        if abs(abs(n[axis]) - 1) > 1e-9:
+            raise ValueError("n has to be along a coordinate axis on a uniform or a prism grid")
+        if self.grid_type == 3:
+            cen = np.asarray(self.grid_pts, dtype=np.float64)
+            abc = np.asarray(self.grid_abc, dtype=np.float64)
+            vol = abc.prod(axis=1)
+            low = np.sign(n[axis]) * cen[:, axis] - 0.5 * abc[:, axis]
+            at = low - low.min() < tol * abc[:, axis].min()
+            return vol, np.where(at, vol / abc[:, axis], 0.0)
+
+        res = np.asarray(self.grid_n, dtype=np.int64)
+        h = np.asarray(self.grid_L, dtype=np.float64) / res
+        # cell index along each axis, in the order of the solver (x runs fastest)
+        idx = np.unravel_index(np.arange(self.ntot), tuple(res), order="F")[axis]
+        at = idx == (0 if n[axis] > 0 else res[axis] - 1)
+        vol = np.full(self.ntot, h.prod())
+        return vol, np.where(at, h.prod() / h[axis], 0.0)
+
+    def _sot_j_per_cell(self) -> np.ndarray:
+        """sot_J, given as one vector or one per cell (or None), as an array (ntot, 3)."""
+        if self.sot_J is None:
+            return np.zeros((self.ntot, 3), dtype=np.float64, order="F")
+        arr = np.asarray(self.sot_J, dtype=np.float64)
+        if arr.size == 3:
+            arr = np.tile(arr.reshape(1, 3), (self.ntot, 1))
+        if arr.shape != (self.ntot, 3):
+            raise ValueError(f"sot_J must be one vector or an array ({self.ntot}, 3), got {arr.shape}")
+        return np.asfortranarray(arr)
+
+    def _sot_sigma_per_cell(self) -> np.ndarray:
+        """sot_sigma as an array (ntot, 3); zeros (sigma from sot_n x J) when it is None."""
+        if self.sot_sigma is None:
+            return np.zeros((self.ntot, 3), dtype=np.float64, order="F")
+        arr = np.asarray(self.sot_sigma, dtype=np.float64)
+        if arr.size == 3:
+            arr = np.tile(arr.reshape(1, 3), (self.ntot, 1))
+        if arr.shape != (self.ntot, 3):
+            raise ValueError(f"sot_sigma must be one vector or an array ({self.ntot}, 3), got {arr.shape}")
+        return np.asfortranarray(arr)
+
+    def _sot_profile_table(self) -> np.ndarray:
+        """sot_profile as an array (nt, 2); a constant factor 1 when it is None."""
+        if self.sot_profile is None:
+            return np.asfortranarray([[0.0, 1.0]])
+        arr = np.asarray(self.sot_profile, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != 2:
+            raise ValueError(f"sot_profile must be an array (nt, 2) of time and factor, got {arr.shape}")
+        return np.asfortranarray(arr)
+
+    def _stt_j_per_cell(self) -> np.ndarray:
+        """stt_J, given as one vector or one per cell (or None), as an array (ntot, 3)."""
+        if self.stt_J is None:
+            return np.zeros((self.ntot, 3), dtype=np.float64, order="F")
+        arr = np.asarray(self.stt_J, dtype=np.float64)
+        if arr.size == 3:
+            arr = np.tile(arr.reshape(1, 3), (self.ntot, 1))
+        if arr.shape != (self.ntot, 3):
+            raise ValueError(f"stt_J must be one vector or an array ({self.ntot}, 3), got {arr.shape}")
+        return np.asfortranarray(arr)
+
+    def _stt_profile_table(self) -> np.ndarray:
+        """stt_profile as an array (nt, 2); a constant factor 1 when it is None."""
+        if self.stt_profile is None:
+            return np.asfortranarray([[0.0, 1.0]])
+        arr = np.asarray(self.stt_profile, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != 2:
+            raise ValueError(f"stt_profile must be an array (nt, 2) of time and factor, got {arr.shape}")
+        return np.asfortranarray(arr)
+
+    def _slonc_args(self) -> dict:
+        """The Slonczewski inputs as the keyword arguments of the Fortran interface: slonc_J as
+        an array (ntot,), slonc_fixed as (ntot, 3) and slonc_prof as (nt, 2)."""
+        if self.slonc_J is None:
+            j = np.zeros(self.ntot, dtype=np.float64)
+        else:
+            j = np.asarray(self.slonc_J, dtype=np.float64).ravel()
+            if j.size == 1:
+                j = np.full(self.ntot, float(j[0]))
+            if j.shape != (self.ntot,):
+                raise ValueError(f"slonc_J must be one value or {self.ntot} values, got {j.size}")
+        if self.slonc_fixed is None:
+            p = np.zeros((self.ntot, 3), dtype=np.float64)
+        else:
+            p = np.asarray(self.slonc_fixed, dtype=np.float64)
+            if p.size == 3:
+                p = np.tile(p.reshape(1, 3), (self.ntot, 1))
+            if p.shape != (self.ntot, 3):
+                raise ValueError(f"slonc_fixed must be one vector or an array ({self.ntot}, 3), got {p.shape}")
+        if self.slonc_prof is None:
+            prof = np.asfortranarray([[0.0, 1.0]])
+        else:
+            prof = np.asarray(self.slonc_prof, dtype=np.float64)
+            if prof.ndim != 2 or prof.shape[1] != 2:
+                raise ValueError(f"slonc_prof must be an array (nt, 2) of time and factor, got {prof.shape}")
+        return dict(slonc_j=np.asfortranarray(j), slonc_fixed=np.asfortranarray(p), slonc_p=self.slonc_P,
+                    slonc_lambda=self.slonc_lambda, slonc_epsp=self.slonc_epsp, slonc_d=self.slonc_d,
+                    slonc_prof=np.asfortranarray(prof))
+
     @property
     def dem_appr(self) -> int:
         return self._dem_appr
@@ -1284,6 +1579,21 @@ class MicromagProblem:
             n_phase=self.n_phase,
             phase_id=self.phase_id,
             a_int=self.A_int,
+            dmi_d=self._dmi_per_cell(self.dmi_D, "dmi_D"),
+            dmi_n=self.dmi_n,
+            dmi_d_bulk=self._dmi_per_cell(self.dmi_D_bulk, "dmi_D_bulk"),
+            sot_j=self._sot_j_per_cell(),
+            sot_theta=self.sot_theta,
+            sot_xi=self.sot_xi,
+            sot_tf=self.sot_tF,
+            sot_n=self.sot_n,
+            sot_profile=self._sot_profile_table(),
+            sot_sigma=self._sot_sigma_per_cell(),
+            stt_j=self._stt_j_per_cell(),
+            stt_p=self.stt_P,
+            stt_beta=self.stt_beta,
+            stt_profile=self._stt_profile_table(),
+            **self._slonc_args(),
         )
 
         result = list(result)
@@ -1454,6 +1764,21 @@ class MicromagProblem:
             n_phase=self.n_phase,
             phase_id=self.phase_id,
             a_int=self.A_int,
+            dmi_d=self._dmi_per_cell(self.dmi_D, "dmi_D"),
+            dmi_n=self.dmi_n,
+            dmi_d_bulk=self._dmi_per_cell(self.dmi_D_bulk, "dmi_D_bulk"),
+            sot_j=self._sot_j_per_cell(),
+            sot_theta=self.sot_theta,
+            sot_xi=self.sot_xi,
+            sot_tf=self.sot_tF,
+            sot_n=self.sot_n,
+            sot_profile=self._sot_profile_table(),
+            sot_sigma=self._sot_sigma_per_cell(),
+            stt_j=self._stt_j_per_cell(),
+            stt_p=self.stt_P,
+            stt_beta=self.stt_beta,
+            stt_profile=self._stt_profile_table(),
+            **self._slonc_args(),
         )
 
         result = list(result)
@@ -1674,6 +1999,21 @@ class MicromagProblem:
             n_phase=self.n_phase,
             phase_id=self.phase_id,
             a_int=self.A_int,
+            dmi_d=self._dmi_per_cell(self.dmi_D, "dmi_D"),
+            dmi_n=self.dmi_n,
+            dmi_d_bulk=self._dmi_per_cell(self.dmi_D_bulk, "dmi_D_bulk"),
+            sot_j=self._sot_j_per_cell(),
+            sot_theta=self.sot_theta,
+            sot_xi=self.sot_xi,
+            sot_tf=self.sot_tF,
+            sot_n=self.sot_n,
+            sot_profile=self._sot_profile_table(),
+            sot_sigma=self._sot_sigma_per_cell(),
+            stt_j=self._stt_j_per_cell(),
+            stt_p=self.stt_P,
+            stt_beta=self.stt_beta,
+            stt_profile=self._stt_profile_table(),
+            **self._slonc_args(),
         )
 
         result = list(result)

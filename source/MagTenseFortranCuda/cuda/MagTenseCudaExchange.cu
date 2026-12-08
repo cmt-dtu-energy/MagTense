@@ -10,6 +10,11 @@
 // The kernel runs on its own non-blocking stream, because computeHeff calls it from an OpenMP task
 // while the main thread may be running the dip-fmm demag field on the same GPU.
 //
+// The Dzyaloshinskii-Moriya field, when there is one, is a second sparse product on the same
+// vectors, H += diag(s_d) * A_dmi * [mx; my; mz] with a 3n x 3n operator that couples the
+// components. It is uploaded after the exchange operator (cu_exchange_dmi_init) and then added by
+// a second kernel on the same stream, between the exchange kernel and the copy back.
+//
 // Set MAGTENSE_EXCHANGE_GPU=0 to keep the exchange field on the CPU in a CUDA run.
 
 #include <cuda_runtime.h>
@@ -27,6 +32,11 @@ struct ExchangeGpu {
     double *vals = nullptr;
     double *M = nullptr;    // [mx; my; mz], 3n
     double *H = nullptr;    // [hx; hy; hz], 3n
+    int dnnz = 0;           // DMI operator, 3n rows, optional
+    int *drowptr = nullptr;
+    int *dcols = nullptr;
+    double *dvals = nullptr;
+    bool dmi = false;
     cudaStream_t stream = nullptr;
     bool ready = false;
 };
@@ -63,6 +73,19 @@ __global__ void exchangeCsr3( int n, const int* __restrict__ rowptr, const int* 
     H[2*n + i] = hz;
 }
 
+// H += A_dmi * M, one thread per row of the 3n x 3n operator
+__global__ void dmiCsrAdd( int n3, const int* __restrict__ rowptr, const int* __restrict__ cols,
+                           const double* __restrict__ vals, const double* __restrict__ M,
+                           double* __restrict__ H )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if ( i >= n3 ) return;
+    double h = 0.0;
+    const int k_end = rowptr[i+1];
+    for ( int k = rowptr[i]; k < k_end; ++k ) h += vals[k] * M[cols[k]];
+    H[i] += h;
+}
+
 } // namespace
 
 extern "C" {
@@ -75,6 +98,9 @@ void cu_exchange_destroy()
     cudaFree( g_exch.vals );
     cudaFree( g_exch.M );
     cudaFree( g_exch.H );
+    cudaFree( g_exch.drowptr );
+    cudaFree( g_exch.dcols );
+    cudaFree( g_exch.dvals );
     if ( g_exch.stream ) cudaStreamDestroy( g_exch.stream );
     g_exch = ExchangeGpu();
 }
@@ -108,7 +134,42 @@ int cu_exchange_init( const int* n, const int* nnz, const int* rowptr, const int
     return 0;
 }
 
-// H = diag(s) * A_exch * M for the three components. Returns 0 on success and -1 on a CUDA error.
+// Uploads the DMI operator (3n x 3n on [mx; my; mz], zero-based three-array CSR, row scaling
+// applied) next to an exchange operator that is already on the GPU. Returns 0 on success and -1
+// otherwise; the exchange operator stays as it is in both cases, and the caller then adds the DMI
+// field on the CPU.
+int cu_exchange_dmi_init( const int* n3, const int* nnz, const int* rowptr, const int* cols, const double* vals )
+{
+    if ( !g_exch.ready || *n3 != 3 * g_exch.n ) return -1;
+    g_exch.dmi = false;
+    cudaFree( g_exch.drowptr );
+    cudaFree( g_exch.dcols );
+    cudaFree( g_exch.dvals );
+    g_exch.drowptr = nullptr;
+    g_exch.dcols = nullptr;
+    g_exch.dvals = nullptr;
+    g_exch.dnnz = *nnz;
+    bool ok = check( cudaMalloc( &g_exch.drowptr, (*n3 + 1) * sizeof(int) ), "cudaMalloc DMI rowptr" )
+        && check( cudaMalloc( &g_exch.dcols, g_exch.dnnz * sizeof(int) ), "cudaMalloc DMI cols" )
+        && check( cudaMalloc( &g_exch.dvals, g_exch.dnnz * sizeof(double) ), "cudaMalloc DMI vals" )
+        && check( cudaMemcpy( g_exch.drowptr, rowptr, (*n3 + 1) * sizeof(int), cudaMemcpyHostToDevice ), "copy DMI rowptr" )
+        && check( cudaMemcpy( g_exch.dcols, cols, g_exch.dnnz * sizeof(int), cudaMemcpyHostToDevice ), "copy DMI cols" )
+        && check( cudaMemcpy( g_exch.dvals, vals, g_exch.dnnz * sizeof(double), cudaMemcpyHostToDevice ), "copy DMI vals" );
+    if ( !ok ) {
+        cudaFree( g_exch.drowptr );
+        cudaFree( g_exch.dcols );
+        cudaFree( g_exch.dvals );
+        g_exch.drowptr = nullptr;
+        g_exch.dcols = nullptr;
+        g_exch.dvals = nullptr;
+        return -1;
+    }
+    g_exch.dmi = true;
+    return 0;
+}
+
+// H = diag(s) * A_exch * M for the three components, plus the DMI field when its operator has
+// been uploaded. Returns 0 on success and -1 on a CUDA error.
 int cu_exchange_apply( const double* Mx, const double* My, const double* Mz, double* Hx, double* Hy, double* Hz )
 {
     if ( !g_exch.ready ) return -1;
@@ -123,6 +184,11 @@ int cu_exchange_apply( const double* Mx, const double* My, const double* Mz, dou
     // A launch failure (e.g. no kernel image for the device) is reported here and not by the
     // synchronization below
     if ( !check( cudaGetLastError(), "exchange kernel launch" ) ) return -1;
+    if ( g_exch.dmi ) {
+        dmiCsrAdd<<< (3 * n + block - 1) / block, block, 0, s >>>( 3 * n, g_exch.drowptr, g_exch.dcols, g_exch.dvals,
+                                                                   g_exch.M, g_exch.H );
+        if ( !check( cudaGetLastError(), "DMI kernel launch" ) ) return -1;
+    }
     cudaMemcpyAsync( Hx, g_exch.H,         bytes, cudaMemcpyDeviceToHost, s );
     cudaMemcpyAsync( Hy, g_exch.H + n,     bytes, cudaMemcpyDeviceToHost, s );
     cudaMemcpyAsync( Hz, g_exch.H + 2 * n, bytes, cudaMemcpyDeviceToHost, s );

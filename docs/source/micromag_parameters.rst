@@ -106,11 +106,17 @@ Material and anisotropy
    * - ``alpha``
      - ``alpha``
      - ``4.42e3``
-     - Damping constant [m/(A s)]. Zero switches to the ``alphat`` table.
+     - Damping constant :math:`\alpha` of the Landau-Lifshitz equation
+       [m/(A s)]; :math:`\alpha_\mathrm{G}\gamma_0/(1 + \alpha_\mathrm{G}^2)`
+       for a Gilbert damping :math:`\alpha_\mathrm{G}`, see
+       :ref:`Gilbert damping and the Landau-Lifshitz parameters`. Zero switches
+       to the ``alphat`` table.
    * - ``gamma``
      - ``gamma``
      - ``2.21e5``
-     - Precession constant [m/(A s)]. Zero removes precession.
+     - Precession constant :math:`\gamma` of the Landau-Lifshitz equation
+       [m/(A s)]; :math:`\gamma_0/(1 + \alpha_\mathrm{G}^2)` for the
+       gyromagnetic ratio :math:`\gamma_0`. Zero removes precession.
    * - ``alphat``, ``nt_alpha``
      - ``t_alpha``, ``alpha_fct``
      - ``0``
@@ -287,9 +293,10 @@ Exchange
      - Description
    * - ``exch_meth``
      - ``exch_meth``
-     - ``DirectLaplacianNeumann``
-     - ``DirectLaplacianNeumann`` (1) or ``GGNeumann`` (2). Matlab:
-       ``setMicroMagExchMethod``.
+     - ``Sushi``
+     - ``DirectLaplacianNeumann`` (1), ``GGNeumann`` (2), ``CellHessian`` (3)
+       or ``Sushi`` (4). Matlab: ``setMicroMagExchMethod``. Python: the names
+       in lower case. The default is ``Sushi``; a uniform grid does not use it.
    * - ``exch_intpn``
      - ``exch_intpn``
      - ``Extended``
@@ -323,6 +330,122 @@ Exchange
      - Periodic exchange boundaries along x, y and z.
 
 See :ref:`Exchange interaction` and :ref:`Periodic exchange boundaries`.
+
+----------------------------------------
+DMI and spin torque parameters
+----------------------------------------
+
+.. list-table::
+   :widths: 18 20 16 46
+   :header-rows: 1
+
+   * - Matlab
+     - Python
+     - Default
+     - Description
+   * - ``dmi_D``
+     - ``dmi_D``
+     - ``0``
+     - Interfacial DMI constant in :math:`\mathrm{J/m^2}`, one value or one per
+       cell. 0 disables the term.
+   * - ``dmi_n``
+     - ``dmi_n``
+     - ``[0 0 1]``
+     - Interface normal of the interfacial DMI.
+   * - ``dmi_D_bulk``
+     - ``dmi_D_bulk``
+     - ``0``
+     - Bulk DMI constant in :math:`\mathrm{J/m^2}`, one value or one per cell.
+       0 disables the term.
+   * - ``sot_J``
+     - ``sot_J``
+     - ``[0 0 0]``
+     - Current density in the heavy metal next to each cell in
+       :math:`\mathrm{A/m^2}`, one vector or ``(ntot, 3)``. Matlab:
+       ``setSOTSurfaceCurrent`` sets it on one surface layer; Python:
+       ``set_sot_surface_current``.
+   * - ``sot_theta``
+     - ``sot_theta``
+     - ``0``
+     - Spin Hall angle. 0 disables the torque.
+   * - ``sot_xi``
+     - ``sot_xi``
+     - ``0``
+     - Field-like torque as a fraction of the damping-like one.
+   * - ``sot_tF``
+     - ``sot_tF``
+     - ``0``
+     - Thickness in m of the ferromagnetic layer the torque is spread over.
+       Has to be positive when the torque is on.
+   * - ``sot_n``
+     - ``sot_n``
+     - ``[0 0 1]``
+     - Normal from the heavy metal into the ferromagnet.
+   * - ``sot_profile``
+     - ``sot_profile``
+     - ``[0 1]``
+     - ``nt x 2`` array of time in s and a factor on ``sot_J``, for the dynamic
+       solver. Python default ``None``, a constant factor 1.
+   * - ``sot_sigma``
+     - ``sot_sigma``
+     - ``[0 0 0]``
+     - Optional spin polarization, one vector or ``ntot x 3``; replaces
+       ``sot_n x J/|J|`` when nonzero (only ``|sot_J|`` is used then). Python
+       default ``None``.
+   * - ``stt_J``
+     - ``stt_J``
+     - ``[0 0 0]``
+     - Current density in each cell of the ferromagnet in
+       :math:`\mathrm{A/m^2}`, one vector or ``(ntot, 3)``, for the Zhang-Li
+       spin-transfer torque.
+   * - ``stt_P``
+     - ``stt_P``
+     - ``0``
+     - Spin polarization of the current. 0 disables the torque.
+   * - ``stt_beta``
+     - ``stt_beta``
+     - ``0``
+     - Non-adiabaticity :math:`\beta`.
+   * - ``stt_profile``
+     - ``stt_profile``
+     - ``[0 1]``
+     - ``nt x 2`` array of time in s and a factor on ``stt_J``, for the dynamic
+       solver. Python default ``None``, a constant factor 1.
+   * - ``slonc_J``
+     - ``slonc_J``
+     - ``0``
+     - Current density through each cell in :math:`\mathrm{A/m^2}`, one value
+       or ``ntot``, for the Slonczewski torque; positive when electrons flow
+       from the fixed layer into the free layer. Python default ``None``.
+   * - ``slonc_fixed``
+     - ``slonc_fixed``
+     - ``[0 0 1]``
+     - Magnetization direction of the fixed layer, one vector or
+       ``(ntot, 3)``. Python default ``None``.
+   * - ``slonc_P``
+     - ``slonc_P``
+     - ``0``
+     - Spin polarization. 0 disables the torque.
+   * - ``slonc_lambda``
+     - ``slonc_lambda``
+     - ``1``
+     - Asymmetry parameter :math:`\Lambda > 0`.
+   * - ``slonc_epsp``
+     - ``slonc_epsp``
+     - ``0``
+     - Secondary spin-torque parameter :math:`\varepsilon'`.
+   * - ``slonc_d``
+     - ``slonc_d``
+     - ``0``
+     - Free layer thickness in m; must be set with the torque.
+   * - ``slonc_prof``
+     - ``slonc_prof``
+     - ``[0 1]``
+     - ``nt x 2`` array of time in s and a factor on ``slonc_J``, for the
+       dynamic solver. Python default ``None``, a constant factor 1.
+
+See :ref:`Dzyaloshinskii-Moriya interaction`, :ref:`Spin-orbit torque` and
+:ref:`Spin-transfer torque`.
 
 ----------------------------------------
 Demagnetization

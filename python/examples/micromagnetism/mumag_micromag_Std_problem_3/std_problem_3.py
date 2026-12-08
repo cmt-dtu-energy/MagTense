@@ -214,7 +214,7 @@ def std_prob_3(
             # solver ran on and the cell volumes of the mesh. Divided by Km*V they are the
             # reduced energies of the mumag problem.
             E_red = problem.E_out[:, 0, :] / (Km * np.prod(grid_L))
-            E_exc, E_ext, E_dem, E_ani = E_red.T
+            E_exc, E_ext, E_dem, E_ani = E_red.T[:4]      # the fifth term is the DMI energy, zero here
             # dem, exc, ani, ext - the order the Matlab example has always used
             E_arr[:, i, j] = np.array([E_dem[-1], E_exc[-1], E_ani[-1], E_ext[-1]])
 

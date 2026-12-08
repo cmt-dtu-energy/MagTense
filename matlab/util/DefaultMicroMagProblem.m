@@ -87,10 +87,13 @@ properties
     %                      [Kfact2 0 0]
     K0_arr
 
-    %precession constant
+    %precession constant of the Landau-Lifshitz equation
+    %dm/dt = -gamma m x H - alpha m x (m x H) [m/(A s)]. For a gyromagnetic ratio gamma0 and a
+    %Gilbert damping alpha_G (LLG): gamma = gamma0/(1+alpha_G^2)
     gamma
 
-    %
+    %damping constant of the same equation [m/(A s)]; alpha = alpha_G gamma0/(1+alpha_G^2)
+    %for LLG, so alpha/gamma = alpha_G. Zero switches to the alphat table
     alpha
 
     %Sets how often timestep is displayed from Fortran
@@ -238,7 +241,7 @@ properties
     %from the secant extrapolation of the two previous equilibria and with the step length
     %the previous field ended with (free, skipped across a switching event), 0 to start
     %from the previous equilibrium. The solution struct
-    %returns E (energies), n_feval, min_iter, min_torque, min_status and min_eig, see the
+    %returns E (energies: exchange, external, demagnetization, anisotropy, DMI), n_feval, min_iter, min_torque, min_status and min_eig, see the
     %TechManual.
     min_tol
     min_maxiter
@@ -280,6 +283,72 @@ properties
     n_phase
     phase_id
     A_int
+
+    %Optional interfacial Dzyaloshinskii-Moriya interaction, energy density
+    %D [(m.n) div m - (m.grad)(m.n)] with n = dmi_n. dmi_D is in J/m^2, for every
+    %tile; 0 disables it. Needs a uniform grid, or an unstructured grid with the sushi exchange operator. The
+    %field is part of the returned exchange field and energy.
+    %dmi_D_bulk is the bulk DMI constant [J/m^2], energy density D m . curl m; same
+    %requirements, and the two can be combined. Both are one value or one value per tile
+    %(materials with different D).
+    dmi_D
+    dmi_n
+    dmi_D_bulk
+
+    %Optional spin-orbit torque from a charge current in an adjacent heavy metal, as the
+    %field H_D (m x sigma) + sot_xi H_D sigma, H_D = hbar sot_theta |J| / (2 e mu0 Ms sot_tF),
+    %sigma = sot_n x J / |J|; the damping-like term turns m towards sigma for sot_theta > 0.
+    %sot_J is the current density [A/m^2] in the heavy metal next to each tile, one vector or
+    %ntot x 3; sot_theta the spin Hall angle (0 disables the torque); sot_xi the field-like
+    %fraction; sot_tF the thickness [m] of the ferromagnetic layer; sot_n the normal from the
+    %heavy metal into the ferromagnet; sot_profile nt x 2, time [s] and a factor on sot_J for
+    %the dynamic solver. Not the gradient of an energy: not in the returned fields or
+    %energies, and the 'Explicit' solver (energy minimizer) refuses it; use 'Dynamic' or
+    %'ExplicitLL'. setSOTSurfaceCurrent puts the current on the tiles of one surface only.
+    sot_J
+    sot_theta
+    sot_xi
+    sot_tF
+    sot_n
+    sot_profile
+    %sot_sigma (optional) the spin polarisation, one vector or ntot x 3: when nonzero,
+    %sigma = sot_sigma/|sot_sigma| and H_D uses |sot_J| only (sot_n and the direction of sot_J
+    %are not used), so a sign convention from the literature can be followed directly;
+    %[0 0 0] (default) keeps sigma = sot_n x J / |J|
+    sot_sigma
+
+    %Optional Zhang-Li spin-transfer torque of a current flowing in the ferromagnet itself. In the
+    %Gilbert form of the equation of motion the torque is -(u . grad) m + stt_beta m x (u . grad) m
+    %with u = -stt_P mu_B J / (e Ms (1 + stt_beta^2)), e > 0: u is along the electron flow,
+    %opposite to J, and a domain wall moves along u. stt_J is the current density [A/m^2] in each
+    %tile, one vector or ntot x 3; stt_P the spin polarization (0 disables the torque); stt_beta
+    %the non-adiabaticity; stt_profile nt x 2, time [s] and a factor on stt_J for the dynamic
+    %solver. Works on all grid types and with any exchange operator. Not the gradient of an
+    %energy: not in the returned fields or energies, and the 'Explicit' solver (energy minimizer)
+    %refuses it; use 'Dynamic' or 'ExplicitLL'. Needs gamma > 0.
+    stt_J
+    stt_P
+    stt_beta
+    stt_profile
+
+    %Optional Slonczewski spin-transfer torque of a current flowing through the layers of a spin
+    %valve or tunnel junction. In the Gilbert form of the equation of motion the torque is
+    %gamma0 b_J [eps m x (p x m) + slonc_epsp p x m], b_J = hbar J / (e mu0 Ms slonc_d),
+    %eps = slonc_P L^2 / ((L^2 + 1) + (L^2 - 1) m . p), L = slonc_lambda, the torque of mumax3.
+    %slonc_J is the current density [A/m^2] through each tile, one value or ntot x 1, positive when
+    %electrons flow from the fixed layer into the free layer, which turns m towards p; slonc_fixed
+    %the fixed-layer direction p, one vector or ntot x 3; slonc_P the polarization (0 disables the
+    %torque); slonc_lambda the asymmetry parameter (> 0, default 1); slonc_epsp the secondary,
+    %field-like parameter eps'; slonc_d the free layer thickness [m]; slonc_prof nt x 2, time [s]
+    %and a factor on slonc_J for the dynamic solver. Not the gradient of an energy: not in the
+    %returned fields or energies, and the 'Explicit' solver (energy minimizer) refuses it.
+    slonc_J
+    slonc_fixed
+    slonc_P
+    slonc_lambda
+    slonc_epsp
+    slonc_d
+    slonc_prof
 end
 
 properties (SetAccess=private,GetAccess=public)
@@ -389,7 +458,9 @@ methods
         obj = obj.setMicroMagSolver( 'Dynamic' );
 
         obj.exch_weigh = 8.0;
-        obj = obj.setMicroMagExchMethod( 'DirectLaplacianNeumann' );
+        %exchange operator of an unstructured grid; a uniform grid always uses its own
+        %finite-difference stencil. 'Sushi' is the symmetric, energy based operator.
+        obj = obj.setMicroMagExchMethod( 'Sushi' );
         obj = obj.setMicroMagExchInterpn( 'Extended' ); 
         obj.passExch = int32(0);
         obj.exch_nval = 0;
@@ -408,10 +479,9 @@ methods
         obj.K1 = zeros(obj.ntot,1);
         obj.K2 = zeros(obj.ntot,1);
 
-        %precession constant
-        obj.gamma = 2.21e5; %m/A*s
-
-        %
+        %Landau-Lifshitz constants [m/(A s)]: alpha/gamma = 0.02. Taking gamma as the
+        %gyromagnetic ratio is the original LL equation, faster than LLG by 1+0.02^2
+        obj.gamma = 2.21e5;
         obj.alpha = 4.42e3;
 
         %solution times
@@ -554,6 +624,27 @@ methods
         obj.n_phase = int32(1);
         obj.phase_id = ones(obj.ntot,1);
         obj.A_int = -1;
+        obj.dmi_D = 0;
+        obj.dmi_n = [0 0 1];
+        obj.dmi_D_bulk = 0;
+        obj.sot_J = [0 0 0];
+        obj.sot_theta = 0;
+        obj.sot_xi = 0;
+        obj.sot_tF = 0;
+        obj.sot_n = [0 0 1];
+        obj.sot_profile = [0 1];
+        obj.sot_sigma = [0 0 0];
+        obj.stt_J = [0 0 0];
+        obj.stt_P = 0;
+        obj.stt_beta = 0;
+        obj.stt_profile = [0 1];
+        obj.slonc_J = 0;
+        obj.slonc_fixed = [0 0 1];
+        obj.slonc_P = 0;
+        obj.slonc_lambda = 1;
+        obj.slonc_epsp = 0;
+        obj.slonc_d = 0;
+        obj.slonc_prof = [0 1];
 
     end
     
@@ -663,6 +754,102 @@ methods
             side = unit*2^ceil(log2(max(n_units, 1)) - 1e-9);
         end
         root = [low + 0.5*side, 0.5*side];
+    end
+
+    function [obj, info] = setSOTSurfaceCurrent( obj, J, n, t_F, tol )
+    % Spin-orbit torque from a heavy metal on one flat surface of the magnet: sets sot_J, sot_n
+    % and sot_tF so that only the tiles at that surface feel the torque, and so that the torque
+    % per unit area of the interface is hbar sot_theta |J| / (2 e) whatever the mesh.
+    %
+    % The interface is the plane surface of the grid facing -n (n points from the heavy metal
+    % into the magnet): the first layer of a uniform grid, the prisms with a face in that plane,
+    % the tetrahedra with a face in it. Tile i with interface area A_i and volume V_i gets
+    % J_i = J t_F A_i / V_i. On a layer of equal prisms of thickness h and with the default
+    % t_F = h that is J itself; a tetrahedron standing on the interface gets three times the J of
+    % a prism of its height, because it has a third of the volume per area.
+    %
+    % A torque spread evenly through a film needs no helper: sot_J = J and sot_tF the thickness
+    % of the film.
+    %
+    % J    current density in the heavy metal [A/m^2], one vector, in the plane of the interface
+    % n    normal from the heavy metal into the magnet, default [0 0 1]; a uniform grid and a
+    %      prism grid need it along a coordinate axis
+    % t_F  thickness [m] the torque is referred to (sot_tF); default (or []): the mean thickness
+    %      of the layer of interface tiles, their volume divided by the interface area
+    % tol  a face is in the interface plane when it is within tol times the tile size (prisms)
+    %      or the extent of the mesh (tetrahedra) of it; default 1e-6
+    %
+    % info has the fields cells (number of interface tiles), area (interface area [m^2]), t_F
+    % and effective_thickness = sum_i |J_i| V_i / (|J| area), which equals t_F.
+        if nargin < 3 || isempty(n), n = [0 0 1]; end
+        if nargin < 4, t_F = []; end
+        if nargin < 5, tol = 1e-6; end
+        J = double(J(:)');
+        n = double(n(:)');
+        if ~(norm(n) > 0)
+            error('DefaultMicroMagProblem:sotSurface', 'n is zero');
+        end
+        n = n / norm(n);
+        if ~(norm(cross(n, J)) > 0)
+            error('DefaultMicroMagProblem:sotSurface', 'J has no component in the plane of the interface');
+        end
+
+        if obj.grid_type == 2
+            nod = double(obj.grid_nod);                 % 3 x M
+            ele = double(obj.grid_ele(1:4,:));          % 4 x N, 1-based
+            P = reshape(nod(:, ele), 3, 4, []);
+            v1 = squeeze(P(:,2,:) - P(:,1,:));
+            v2 = squeeze(P(:,3,:) - P(:,1,:));
+            v3 = squeeze(P(:,4,:) - P(:,1,:));
+            vol = abs(dot(v1, cross(v2, v3, 1), 1))' / 6;
+            d = n * nod;
+            on = d - min(d) < tol * norm(max(nod, [], 2) - min(nod, [], 2));
+            on = on(ele);                               % 4 x N
+            area = zeros(size(vol));
+            for i = find(sum(on, 1) == 3)
+                q = P(:, on(:,i), i);
+                area(i) = 0.5 * norm(cross(q(:,2) - q(:,1), q(:,3) - q(:,1)));
+            end
+        else
+            [~, axis] = max(abs(n));
+            if abs(abs(n(axis)) - 1) > 1e-9
+                error('DefaultMicroMagProblem:sotSurface', ...
+                      'n has to be along a coordinate axis on a uniform or a prism grid');
+            end
+            if obj.grid_type == 3
+                cen = double(obj.grid_pts);
+                abc = double(obj.grid_abc);
+                vol = prod(abc, 2);
+                low = sign(n(axis)) * cen(:,axis) - 0.5 * abc(:,axis);
+                at = low - min(low) < tol * min(abc(:,axis));
+                area = at .* vol ./ abc(:,axis);
+            else
+                res = double(obj.grid_n(:)');
+                h = double(obj.grid_L(:)') ./ res;
+                % tile index along each axis, in the order of the solver (x runs fastest)
+                [ix, iy, iz] = ind2sub(res, (1:prod(res))');
+                idx = [ix, iy, iz];
+                if n(axis) > 0, first = 1; else, first = res(axis); end
+                at = idx(:,axis) == first;
+                vol = prod(h) * ones(prod(res), 1);
+                area = at * prod(h) / h(axis);
+            end
+        end
+
+        at = area > 0;
+        if ~any(at)
+            error('DefaultMicroMagProblem:sotSurface', 'no tile has a face in the interface plane');
+        end
+        if isempty(t_F)
+            t_F = sum(vol(at)) / sum(area);
+        end
+        scale = zeros(size(vol));
+        scale(at) = t_F * area(at) ./ vol(at);
+        obj.sot_J = scale * J;
+        obj.sot_n = n;
+        obj.sot_tF = t_F;
+        info = struct('cells', nnz(at), 'area', sum(area), 't_F', t_F, ...
+                      'effective_thickness', sum(scale .* vol) / sum(area));
     end
 
     function [low, high, h] = dipFmmCellExtent( obj )
@@ -904,6 +1091,15 @@ methods
                 obj.exch_meth = int32(1);
             case 'GGNeumann'
                 obj.exch_meth = int32(2);
+            case 'CellHessian'
+                obj.exch_meth = int32(3);
+            case 'Sushi'
+                %symmetric, energy based operator (SUSHI-g), the default; the one the DMI
+                %needs on an unstructured grid. The interface exchange A_int is the stiffness of
+                %the bond between tiles of the two materials, as with the other operators.
+                obj.exch_meth = int32(4);
+            otherwise
+                error('Unknown exchange method ''%s''. Use ''DirectLaplacianNeumann'', ''GGNeumann'', ''CellHessian'' or ''Sushi''.', type_var);
         end
             
     end

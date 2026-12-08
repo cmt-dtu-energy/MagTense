@@ -161,7 +161,8 @@ Units and conventions
      -
    * - Damping :math:`\alpha`, precession :math:`\gamma`
      - m/(A s)
-     - Landau-Lifshitz form, see :ref:`The equation that is solved`
+     - Landau-Lifshitz form, see
+       :ref:`Gilbert damping and the Landau-Lifshitz parameters`
    * - Time
      - s
      -

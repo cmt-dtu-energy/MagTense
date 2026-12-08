@@ -1,0 +1,590 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="./">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spin-transfer torque &mdash; MagTense TechManual  documentation</title>
+      <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="_static/techmanual.css?v=903b4c53" />
+
+  
+    <link rel="shortcut icon" href="_static/MagTense_logo.ico"/>
+      <script src="_static/jquery.js?v=5d32c60e"></script>
+      <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="_static/documentation_options.js?v=7f41d439"></script>
+      <script src="_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
+      <script defer="defer" src="https://cdn.jsdelivr.net/npm/mathjax@4/tex-mml-chtml.js"></script>
+    <script src="_static/js/theme.js"></script>
+    <link rel="author" title="About these documents" href="about.html" />
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" />
+    <link rel="next" title="Micromagnetic output" href="micromag_output.html" />
+    <link rel="prev" title="Spin-orbit torque" href="micromag_sot.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search"  style="background: #cccccc" >
+
+          
+          
+          <a href="index.html">
+            
+              <img src="_static/MagTense_logo.png" class="logo" alt="Logo"/>
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="about.html">About</a></li>
+<li class="toctree-l1"><a class="reference internal" href="installation.html">Installation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="calculations.html">Calculations</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="micromagnetism.html">Micromagnetism</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="micromag_setup.html">Setting up a micromagnetic problem</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_grid.html">Grids and meshes</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_material.html">Material parameters</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_exchange.html">Exchange interaction</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_dmi.html">Dzyaloshinskii-Moriya interaction</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_demag.html">Demagnetization field</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_solvers.html">Solvers and time integration</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_pbc.html">Periodic boundaries and macrogeometry</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_thermal.html">Thermal fluctuations</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_sot.html">Spin-orbit torque</a></li>
+<li class="toctree-l2 current"><a class="current reference internal" href="#">Spin-transfer torque</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#spin-transfer-torque-in-the-solver">Spin-transfer torque in the solver</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#spin-transfer-torque-example">Spin-transfer torque example</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#spin-transfer-torque-validation">Spin-transfer torque validation</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#slonczewski-torque">Slonczewski torque</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#slonczewski-torque-example">Slonczewski torque example</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#slonczewski-torque-validation">Slonczewski torque validation</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#skyrmion-under-current">Skyrmion under current</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_output.html">Micromagnetic output</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_parameters.html">Micromagnetic parameter reference</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_examples.html">Micromagnetic examples and validation</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromagnetism.html#the-equation-that-is-solved">The equation that is solved</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="demag_fmm.html">Demag field - FMM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="timing_and_trace.html">Performance, Timing &amp; Trace Logging</a></li>
+<li class="toctree-l1"><a class="reference internal" href="documentation.html">Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="theory.html">Theoretical aspects</a></li>
+<li class="toctree-l1"><a class="reference internal" href="publications.html">Publications</a></li>
+<li class="toctree-l1"><a class="reference internal" href="gallery.html">Gallery</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu"  style="background: #cccccc" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="index.html">MagTense TechManual</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div class=techmanualtop>
+    <a href=http://www.magtense.org>webpage</a>
+    | <a href=http://github.com/cmt-dtu-energy/MagTense>github</a>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="spin-transfer-torque">
+<h1>Spin-transfer torque<a class="headerlink" href="#spin-transfer-torque" title="Link to this heading"></a></h1>
+<p>MagTense has two models of the torque a spin-polarized current exerts on the
+magnetization: the Zhang-Li torque of a current flowing in the plane of the
+ferromagnet, described first, and the <a class="reference internal" href="#slonczewski-torque"><span class="std std-ref">Slonczewski torque</span></a> of a current
+flowing through the layers of a spin valve or a magnetic tunnel junction,
+described at the end of the page. Both can be used together.</p>
+<p>A spin-polarized current flowing <em>in</em> the ferromagnet exerts a torque wherever
+the magnetization varies in space, and moves domain walls, vortices and
+skyrmions along the electron flow. MagTense includes the model of Zhang and
+Li,</p>
+<p><a class="reference external" href="https://doi.org/10.1103/PhysRevLett.93.127204">Zhang, S. and Li, Z.: Roles of nonequilibrium conduction electrons on the
+magnetization dynamics of ferromagnets, Physical Review Letters, 93, 127204,
+2004</a></p>
+<p>in the form used by mumax3, OOMMF and Fidimag. In the Landau-Lifshitz-Gilbert
+equation it adds the two terms</p>
+<div class="math notranslate nohighlight">
+\[\frac{\partial \mathbf{m}}{\partial t} = \dots
+- (\mathbf{u}\cdot\nabla)\,\mathbf{m}
++ \beta\, \mathbf{m}\times(\mathbf{u}\cdot\nabla)\,\mathbf{m},
+\qquad
+\mathbf{u} = -\frac{P\, \mu_B}{e\, M_s\, (1 + \beta^2)}\, \mathbf{J},\]</div>
+<p>the adiabatic and the non-adiabatic torque, where <span class="math notranslate nohighlight">\(\mathbf{J}\)</span> is the
+current density in the ferromagnet, <span class="math notranslate nohighlight">\(P\)</span> its spin polarization,
+<span class="math notranslate nohighlight">\(\beta\)</span> the non-adiabaticity and <span class="math notranslate nohighlight">\(e &gt; 0\)</span> the elementary charge.
+The drift velocity <span class="math notranslate nohighlight">\(\mathbf{u}\)</span> points along the electron flow, opposite
+to <span class="math notranslate nohighlight">\(\mathbf{J}\)</span>, and a domain wall moves along <span class="math notranslate nohighlight">\(\mathbf{u}\)</span>. The
+factor <span class="math notranslate nohighlight">\(1/(1+\beta^2)\)</span> is the one of mumax3; some papers leave it out,
+which changes <span class="math notranslate nohighlight">\(u\)</span> by less than 1 % for the usual <span class="math notranslate nohighlight">\(\beta\)</span>.</p>
+<table class="docutils align-default">
+<colgroup>
+<col style="width: 20.0%" />
+<col style="width: 18.0%" />
+<col style="width: 62.0%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>Matlab</p></th>
+<th class="head"><p>Python</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">stt_J</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">stt_J</span></code></p></td>
+<td><p>Current density in each cell in <span class="math notranslate nohighlight">\(\mathrm{A/m^2}\)</span>: one vector for
+all cells or an array <code class="docutils literal notranslate"><span class="pre">(ntot,</span> <span class="pre">3)</span></code>. Cells with <span class="math notranslate nohighlight">\(\mathbf{J} = 0\)</span>
+feel no torque.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">stt_P</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">stt_P</span></code></p></td>
+<td><p>Spin polarization <span class="math notranslate nohighlight">\(P\)</span>. The default 0 disables the torque.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">stt_beta</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">stt_beta</span></code></p></td>
+<td><p>Non-adiabaticity <span class="math notranslate nohighlight">\(\beta\)</span>. The default is 0.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">stt_profile</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">stt_profile</span></code></p></td>
+<td><p>Time profile of the current: an <code class="docutils literal notranslate"><span class="pre">nt</span> <span class="pre">x</span> <span class="pre">2</span></code> array of time in s and a
+factor on <code class="docutils literal notranslate"><span class="pre">stt_J</span></code>, interpolated linearly by the dynamic solver. The
+default is a constant factor 1.</p></td>
+</tr>
+</tbody>
+</table>
+<p>The current density is an input, not computed: a current that flows around a
+hole or a notch has to be given cell by cell.</p>
+<section id="spin-transfer-torque-in-the-solver">
+<h2>Spin-transfer torque in the solver<a class="headerlink" href="#spin-transfer-torque-in-the-solver" title="Link to this heading"></a></h2>
+<p>The two torques enter as the effective field</p>
+<div class="math notranslate nohighlight">
+\[\mathbf{H}_\mathrm{STT} = -\frac{1}{\gamma_0}
+\left[ \mathbf{m}\times(\mathbf{u}\cdot\nabla)\,\mathbf{m}
++ \beta\, (\mathbf{u}\cdot\nabla)\,\mathbf{m} \right],\]</div>
+<p>which in the Landau-Lifshitz form of <a class="reference internal" href="micromagnetism.html#the-equation-that-is-solved"><span class="std std-ref">The equation that is solved</span></a> gives
+exactly the torques above, <span class="math notranslate nohighlight">\(\gamma_0 = \gamma + \alpha^2/\gamma\)</span> being
+recovered from the two coefficients of the solver. With a Gilbert damping
+<span class="math notranslate nohighlight">\(\alpha_\mathrm{G}\)</span> set <span class="math notranslate nohighlight">\(\gamma\)</span> and <span class="math notranslate nohighlight">\(\alpha\)</span> as in the
+note on <a class="reference internal" href="micromag_sot.html#spin-orbit-torque-in-the-equation-of-motion"><span class="std std-ref">Spin-orbit torque in the equation of motion</span></a>.</p>
+<p>The directional derivative <span class="math notranslate nohighlight">\((\mathbf{u}\cdot\nabla)\)</span> is a sparse matrix
+built once from the cell gradient of the symmetric exchange operator, on
+every grid type and whichever exchange operator is selected for the exchange
+itself:</p>
+<ul class="simple">
+<li><p>on a uniform grid it is the central difference, as in mumax3, and at a free
+surface half the one-sided difference;</p></li>
+<li><p>on unstructured prisms and tetrahedra it is
+<span class="math notranslate nohighlight">\(\frac{1}{|K|}\sum_s |s|\,(\mathbf{u}\cdot\mathbf{n}_{Ks})\,\mathbf{m}_s\)</span>
+with the face values of the exchange operator, exact for linear fields.</p></li>
+</ul>
+<p>Periodic boundaries follow <code class="docutils literal notranslate"><span class="pre">exchPBC</span></code>; a periodic direction needs at least
+three cells on a uniform grid. Cells with <span class="math notranslate nohighlight">\(A_0 = 0\)</span> are voids, as for
+the exchange.</p>
+<p>The torque is not the gradient of an energy, so, as for the
+<a class="reference internal" href="micromag_sot.html#spin-orbit-torque"><span class="std std-ref">Spin-orbit torque</span></a>, the energy minimizer stops with a message, the
+field is not among the returned field terms and has no energy term, and the
+relaxation by time integration uses a constant current. The solver also
+needs <span class="math notranslate nohighlight">\(\gamma &gt; 0\)</span>.</p>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Without exchange nothing damps magnetization patterns at the scale of the
+cells. On an irregular mesh the discrete gradient lets such patterns grow
+under a current, so a calculation with <span class="math notranslate nohighlight">\(A_0 = 0\)</span> on tetrahedra is only
+meaningful over short times. With exchange the motion is stable, also at a
+damping of 0.02.</p>
+</div>
+</section>
+<section id="spin-transfer-torque-example">
+<h2>Spin-transfer torque example<a class="headerlink" href="#spin-transfer-torque-example" title="Link to this heading"></a></h2>
+<p>A domain wall in a perpendicular strip, in Python. The wall is relaxed with
+the energy minimizer without the current, and then driven with the dynamic
+solver by a current along <span class="math notranslate nohighlight">\(+x\)</span>, so that it moves towards <span class="math notranslate nohighlight">\(-x\)</span>:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">alpha_G</span><span class="p">,</span> <span class="n">gamma_0</span> <span class="o">=</span> <span class="mf">0.3</span><span class="p">,</span> <span class="mf">2.211e5</span>
+<span class="n">common</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">(</span><span class="n">res</span><span class="o">=</span><span class="p">[</span><span class="mi">600</span><span class="p">,</span> <span class="mi">4</span><span class="p">,</span> <span class="mi">1</span><span class="p">],</span> <span class="n">grid_L</span><span class="o">=</span><span class="p">[</span><span class="mf">1200e-9</span><span class="p">,</span> <span class="mf">8e-9</span><span class="p">,</span> <span class="mf">1e-9</span><span class="p">],</span> <span class="n">Ms</span><span class="o">=</span><span class="mf">5.8e5</span><span class="p">,</span> <span class="n">A0</span><span class="o">=</span><span class="mf">1.5e-11</span><span class="p">,</span>
+              <span class="n">K0</span><span class="o">=</span><span class="mf">6e5</span><span class="p">,</span> <span class="n">exchPBC</span><span class="o">=</span><span class="p">[</span><span class="mi">0</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">0</span><span class="p">],</span> <span class="n">usedemag</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+              <span class="n">gamma</span><span class="o">=</span><span class="n">gamma_0</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">+</span> <span class="n">alpha_G</span><span class="o">**</span><span class="mi">2</span><span class="p">),</span>
+              <span class="n">alpha</span><span class="o">=</span><span class="n">alpha_G</span> <span class="o">*</span> <span class="n">gamma_0</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">+</span> <span class="n">alpha_G</span><span class="o">**</span><span class="mi">2</span><span class="p">))</span>
+
+<span class="n">relax</span> <span class="o">=</span> <span class="n">MicromagProblem</span><span class="p">(</span><span class="n">m0</span><span class="o">=</span><span class="n">m_wall</span><span class="p">,</span> <span class="n">solver</span><span class="o">=</span><span class="s2">&quot;explicit&quot;</span><span class="p">,</span> <span class="o">**</span><span class="n">common</span><span class="p">)</span>
+<span class="o">...</span>
+<span class="n">drive</span> <span class="o">=</span> <span class="n">MicromagProblem</span><span class="p">(</span><span class="n">m0</span><span class="o">=</span><span class="n">m_relaxed</span><span class="p">,</span> <span class="n">solver</span><span class="o">=</span><span class="s2">&quot;dynamic&quot;</span><span class="p">,</span> <span class="o">**</span><span class="n">common</span><span class="p">,</span>
+                        <span class="n">stt_J</span><span class="o">=</span><span class="p">[</span><span class="mf">1.6e12</span><span class="p">,</span> <span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">],</span> <span class="n">stt_P</span><span class="o">=</span><span class="mf">0.5</span><span class="p">,</span> <span class="n">stt_beta</span><span class="o">=</span><span class="mf">0.6</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>The same in Matlab:</p>
+<div class="highlight-matlab notranslate"><div class="highlight"><pre><span></span><span class="n">problem</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="n">problem</span><span class="p">.</span><span class="n">setMicroMagSolver</span><span class="p">(</span><span class="s">&#39;Dynamic&#39;</span><span class="p">);</span>
+<span class="n">problem</span><span class="p">.</span><span class="n">stt_J</span><span class="w">    </span><span class="p">=</span><span class="w"> </span><span class="p">[</span><span class="mf">1.6e12</span><span class="w"> </span><span class="mi">0</span><span class="w"> </span><span class="mi">0</span><span class="p">];</span>
+<span class="n">problem</span><span class="p">.</span><span class="n">stt_P</span><span class="w">    </span><span class="p">=</span><span class="w"> </span><span class="mf">0.5</span><span class="p">;</span>
+<span class="n">problem</span><span class="p">.</span><span class="n">stt_beta</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="mf">0.6</span><span class="p">;</span>
+</pre></div>
+</div>
+</section>
+<section id="spin-transfer-torque-validation">
+<h2>Spin-transfer torque validation<a class="headerlink" href="#spin-transfer-torque-validation" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">stt_test</span></code> uses a spin helix of wave number <span class="math notranslate nohighlight">\(k\)</span> along the current,
+without exchange, anisotropy and demagnetization and periodic along its axis,
+for which the equation of motion has the closed solution</p>
+<div class="math notranslate nohighlight">
+\[\phi = \frac{1 + \alpha_\mathrm{G}\beta}{1 + \alpha_\mathrm{G}^2}\, u k t,
+\qquad
+\tan\frac{\theta}{2} = \tan\frac{\theta_0}{2}\,
+\exp\left( -\frac{\beta - \alpha_\mathrm{G}}{1 + \alpha_\mathrm{G}^2}\, u k t \right),\]</div>
+<p>for the phase <span class="math notranslate nohighlight">\(\phi\)</span> and the cone angle <span class="math notranslate nohighlight">\(\theta\)</span>: the helix moves
+along <span class="math notranslate nohighlight">\(\mathbf{u}\)</span> and its cone opens or closes unless
+<span class="math notranslate nohighlight">\(\beta = \alpha_\mathrm{G}\)</span>. On a uniform grid, with <span class="math notranslate nohighlight">\(k\)</span> replaced
+by <span class="math notranslate nohighlight">\(\sin(kh)/h\)</span> for the central difference, MagTense reproduces it to
+<span class="math notranslate nohighlight">\(10^{-10}\)</span>; unstructured prisms give the same result and tetrahedra the
+continuum one to 0.2 %. The test also covers the direction of the current, a
+current per cell, the time profile and the refusals.</p>
+<p>The example <code class="docutils literal notranslate"><span class="pre">Domain_wall_current</span></code> drives a domain wall in a perpendicular strip,
+<span class="math notranslate nohighlight">\(\Delta = 5\)</span> nm, <span class="math notranslate nohighlight">\(\alpha_\mathrm{G} = 0.3\)</span>,
+<span class="math notranslate nohighlight">\(u = 100\)</span> m/s, and compares the velocity with mumax3 and with the
+one-dimensional model of</p>
+<p><a class="reference external" href="https://doi.org/10.1209/epl/i2004-10452-6">Thiaville, A. et al.: Micromagnetic understanding of current-driven domain
+wall motion in patterned nanowires, Europhysics Letters, 69, 990, 2005</a></p>
+<p>which without demagnetization gives
+<span class="math notranslate nohighlight">\(v = u\,(1 + \alpha_\mathrm{G}\beta)/(1 + \alpha_\mathrm{G}^2)\)</span> for a
+free wall, which turns at the same time, and <span class="math notranslate nohighlight">\(v = (\beta/\alpha_\mathrm{G})\,u\)</span>
+for a Néel wall held by the interfacial DMI, which does not move at all for
+<span class="math notranslate nohighlight">\(\beta = 0\)</span>.</p>
+<table class="docutils align-default">
+<colgroup>
+<col style="width: 28.0%" />
+<col style="width: 24.0%" />
+<col style="width: 24.0%" />
+<col style="width: 24.0%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>Case</p></th>
+<th class="head"><p>MagTense [m/s]</p></th>
+<th class="head"><p>mumax3 [m/s]</p></th>
+<th class="head"><p>1D model [m/s]</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>no DMI, <span class="math notranslate nohighlight">\(\beta = 0\)</span></p></td>
+<td><p>89.225</p></td>
+<td><p>89.225</p></td>
+<td><p>91.743</p></td>
+</tr>
+<tr class="row-odd"><td><p>no DMI, <span class="math notranslate nohighlight">\(\beta = 0.3\)</span></p></td>
+<td><p>97.253</p></td>
+<td><p>97.253</p></td>
+<td><p>100.000</p></td>
+</tr>
+<tr class="row-even"><td><p>no DMI, <span class="math notranslate nohighlight">\(\beta = 0.6\)</span></p></td>
+<td><p>105.283</p></td>
+<td><p>105.282</p></td>
+<td><p>108.257</p></td>
+</tr>
+<tr class="row-odd"><td><p>DMI, <span class="math notranslate nohighlight">\(\beta = 0\)</span></p></td>
+<td><p>0.000</p></td>
+<td><p>-</p></td>
+<td><p>0</p></td>
+</tr>
+<tr class="row-even"><td><p>DMI, <span class="math notranslate nohighlight">\(\beta = 0.3\)</span></p></td>
+<td><p>97.320</p></td>
+<td><p>97.320</p></td>
+<td><p>100.000</p></td>
+</tr>
+<tr class="row-odd"><td><p>DMI, <span class="math notranslate nohighlight">\(\beta = 0.6\)</span></p></td>
+<td><p>194.640</p></td>
+<td><p>194.640</p></td>
+<td><p>200.000</p></td>
+</tr>
+</tbody>
+</table>
+<p>The values are for a uniform grid with 2 nm cells; unstructured prisms give
+the same velocity. The 2.7 % below the model, common to both codes, is the
+error of the central difference across the wall; with 1 nm cells it is 0.7 %.
+Kuhn tetrahedra give the model to 0.7 %, also at
+<span class="math notranslate nohighlight">\(\alpha_\mathrm{G} = 0.02\)</span>.</p>
+<p>Both tests are in the Matlab and the Python test suite, see
+<a class="reference internal" href="micromag_examples.html#running-the-test-suites"><span class="std std-ref">Running the test suites</span></a>.</p>
+</section>
+<section id="slonczewski-torque">
+<h2>Slonczewski torque<a class="headerlink" href="#slonczewski-torque" title="Link to this heading"></a></h2>
+<p>A current flowing <em>through</em> the layers of a spin valve or a magnetic tunnel
+junction is spin polarized by the fixed layer, magnetized along
+<span class="math notranslate nohighlight">\(\mathbf{p}\)</span>, and exerts a torque on the free layer, the model of</p>
+<p><a class="reference external" href="https://doi.org/10.1016/0304-8853(96)00062-5">Slonczewski, J. C.: Current-driven excitation of magnetic multilayers,
+Journal of Magnetism and Magnetic Materials, 159, L1, 1996</a></p>
+<p>with the angular dependence of</p>
+<p><a class="reference external" href="https://doi.org/10.1103/PhysRevB.70.172405">Xiao, J., Zangwill, A. and Stiles, M. D.: Boltzmann test of Slonczewski’s
+theory of spin-transfer torque, Physical Review B, 70, 172405, 2004</a></p>
+<p>in the form used by mumax3. In the Landau-Lifshitz-Gilbert equation it adds</p>
+<div class="math notranslate nohighlight">
+\[\frac{\partial \mathbf{m}}{\partial t} = \dots
++ \gamma_0 b_J \left[ \varepsilon\, \mathbf{m}\times(\mathbf{p}\times\mathbf{m})
++ \varepsilon'\, \mathbf{p}\times\mathbf{m} \right],
+\qquad
+b_J = \frac{\hbar J}{e \mu_0 M_s d},
+\qquad
+\varepsilon = \frac{P \Lambda^2}{(\Lambda^2 + 1) + (\Lambda^2 - 1)\,\mathbf{m}\cdot\mathbf{p}},\]</div>
+<p>the damping-like torque, which turns <span class="math notranslate nohighlight">\(\mathbf{m}\)</span> towards
+<span class="math notranslate nohighlight">\(\mathbf{p}\)</span> for <span class="math notranslate nohighlight">\(J &gt; 0\)</span>, and the field-like torque of a field
+<span class="math notranslate nohighlight">\(b_J \varepsilon' \mathbf{p}\)</span>. <span class="math notranslate nohighlight">\(J\)</span> is the current density through
+the free layer, positive when the electrons flow from the fixed layer into the
+free layer, <span class="math notranslate nohighlight">\(d\)</span> the thickness of the free layer, <span class="math notranslate nohighlight">\(P\)</span> the spin
+polarization, <span class="math notranslate nohighlight">\(\Lambda\)</span> the asymmetry parameter (<span class="math notranslate nohighlight">\(\Lambda = 1\)</span>
+removes the dependence on the angle between <span class="math notranslate nohighlight">\(\mathbf{m}\)</span> and
+<span class="math notranslate nohighlight">\(\mathbf{p}\)</span>) and <span class="math notranslate nohighlight">\(\varepsilon'\)</span> the secondary spin-torque
+parameter.</p>
+<table class="docutils align-default">
+<colgroup>
+<col style="width: 20.0%" />
+<col style="width: 18.0%" />
+<col style="width: 62.0%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>Matlab</p></th>
+<th class="head"><p>Python</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">slonc_J</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">slonc_J</span></code></p></td>
+<td><p>Current density through each cell in <span class="math notranslate nohighlight">\(\mathrm{A/m^2}\)</span>: one value
+for all cells or one per cell. Cells with <span class="math notranslate nohighlight">\(J = 0\)</span> feel no
+torque.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">slonc_fixed</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">slonc_fixed</span></code></p></td>
+<td><p>Direction <span class="math notranslate nohighlight">\(\mathbf{p}\)</span> of the fixed layer: one vector for all
+cells or an array <code class="docutils literal notranslate"><span class="pre">(ntot,</span> <span class="pre">3)</span></code>; normalised by the solver.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">slonc_P</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">slonc_P</span></code></p></td>
+<td><p>Spin polarization <span class="math notranslate nohighlight">\(P\)</span>. The default 0 disables the torque.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">slonc_lambda</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">slonc_lambda</span></code></p></td>
+<td><p>Asymmetry parameter <span class="math notranslate nohighlight">\(\Lambda &gt; 0\)</span>. The default is 1.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">slonc_epsp</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">slonc_epsp</span></code></p></td>
+<td><p>Secondary spin-torque parameter <span class="math notranslate nohighlight">\(\varepsilon'\)</span>. The default is 0.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">slonc_d</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">slonc_d</span></code></p></td>
+<td><p>Thickness <span class="math notranslate nohighlight">\(d\)</span> of the free layer in m; the solver stops when it
+is not set.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">slonc_prof</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">slonc_prof</span></code></p></td>
+<td><p>Time profile of the current: an <code class="docutils literal notranslate"><span class="pre">nt</span> <span class="pre">x</span> <span class="pre">2</span></code> array of time in s and a
+factor on <code class="docutils literal notranslate"><span class="pre">slonc_J</span></code>, interpolated linearly by the dynamic solver. The
+default is a constant factor 1.</p></td>
+</tr>
+</tbody>
+</table>
+<p>The names are at most 12 characters long, as the Matlab interface requires.
+The torque enters as the effective field</p>
+<div class="math notranslate nohighlight">
+\[\mathbf{H}_\mathrm{SL} = b_J \left[ \varepsilon\, (\mathbf{m}\times\mathbf{p})
++ \varepsilon'\, \mathbf{p} \right],\]</div>
+<p>which needs no gradient and works on every grid type. With a Gilbert damping
+<span class="math notranslate nohighlight">\(\alpha_\mathrm{G}\)</span> set <span class="math notranslate nohighlight">\(\gamma\)</span> and <span class="math notranslate nohighlight">\(\alpha\)</span> as in the note on
+<a class="reference internal" href="micromag_sot.html#spin-orbit-torque-in-the-equation-of-motion"><span class="std std-ref">Spin-orbit torque in the equation of motion</span></a>; the Landau-Lifshitz form
+then carries the <span class="math notranslate nohighlight">\(\alpha_\mathrm{G}\)</span> corrections of both torques. These
+agree with the code of mumax3; the formula printed in the mumax3 paper has the
+opposite sign of the term <span class="math notranslate nohighlight">\(\alpha_\mathrm{G}\varepsilon'\)</span> in the
+damping-like torque, which mumax3 itself does not use. As for the
+<a class="reference internal" href="micromag_sot.html#spin-orbit-torque"><span class="std std-ref">Spin-orbit torque</span></a>, the energy minimizer stops with a message, and the
+field is not among the returned field terms and has no energy term.</p>
+<p>The spin-orbit torque of MagTense is the same torque with <span class="math notranslate nohighlight">\(\Lambda = 1\)</span>,
+<span class="math notranslate nohighlight">\(\mathbf{p} = \boldsymbol{\sigma}\)</span>, <span class="math notranslate nohighlight">\(P = \theta_\mathrm{SH}\)</span>,
+<span class="math notranslate nohighlight">\(d = t_F\)</span> and <span class="math notranslate nohighlight">\(\varepsilon' = \xi P / 2\)</span>; the two differ in how the
+current and its direction are given.</p>
+</section>
+<section id="slonczewski-torque-example">
+<h2>Slonczewski torque example<a class="headerlink" href="#slonczewski-torque-example" title="Link to this heading"></a></h2>
+<p>A nanopillar of <span class="math notranslate nohighlight">\(100 \times 50 \times 3\)</span> nm with the fixed layer in-plane
+at 20 degrees to <span class="math notranslate nohighlight">\(x\)</span>, in Python, with a current that turns the free layer
+away from the fixed layer and reverses it:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">alpha_G</span><span class="p">,</span> <span class="n">gamma_0</span> <span class="o">=</span> <span class="mf">0.01</span><span class="p">,</span> <span class="mf">2.211e5</span>
+<span class="n">ang</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">deg2rad</span><span class="p">(</span><span class="mf">20.0</span><span class="p">)</span>
+<span class="n">problem</span> <span class="o">=</span> <span class="n">MicromagProblem</span><span class="p">(</span><span class="n">res</span><span class="o">=</span><span class="p">[</span><span class="mi">40</span><span class="p">,</span> <span class="mi">20</span><span class="p">,</span> <span class="mi">1</span><span class="p">],</span> <span class="n">grid_L</span><span class="o">=</span><span class="p">[</span><span class="mf">100e-9</span><span class="p">,</span> <span class="mf">50e-9</span><span class="p">,</span> <span class="mf">3e-9</span><span class="p">],</span> <span class="n">m0</span><span class="o">=</span><span class="n">m0</span><span class="p">,</span>
+                          <span class="n">Ms</span><span class="o">=</span><span class="mf">8e5</span><span class="p">,</span> <span class="n">A0</span><span class="o">=</span><span class="mf">1.3e-11</span><span class="p">,</span> <span class="n">K0</span><span class="o">=</span><span class="mf">0.0</span><span class="p">,</span> <span class="n">solver</span><span class="o">=</span><span class="s2">&quot;dynamic&quot;</span><span class="p">,</span>
+                          <span class="n">gamma</span><span class="o">=</span><span class="n">gamma_0</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">+</span> <span class="n">alpha_G</span><span class="o">**</span><span class="mi">2</span><span class="p">),</span>
+                          <span class="n">alpha</span><span class="o">=</span><span class="n">alpha_G</span> <span class="o">*</span> <span class="n">gamma_0</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">+</span> <span class="n">alpha_G</span><span class="o">**</span><span class="mi">2</span><span class="p">),</span>
+                          <span class="n">slonc_J</span><span class="o">=-</span><span class="mf">3e11</span><span class="p">,</span> <span class="n">slonc_fixed</span><span class="o">=</span><span class="p">[</span><span class="n">np</span><span class="o">.</span><span class="n">cos</span><span class="p">(</span><span class="n">ang</span><span class="p">),</span> <span class="n">np</span><span class="o">.</span><span class="n">sin</span><span class="p">(</span><span class="n">ang</span><span class="p">),</span> <span class="mf">0.0</span><span class="p">],</span>
+                          <span class="n">slonc_P</span><span class="o">=</span><span class="mf">0.5669</span><span class="p">,</span> <span class="n">slonc_lambda</span><span class="o">=</span><span class="mf">1.0</span><span class="p">,</span> <span class="n">slonc_d</span><span class="o">=</span><span class="mf">3e-9</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>The same in Matlab:</p>
+<div class="highlight-matlab notranslate"><div class="highlight"><pre><span></span><span class="n">problem</span><span class="p">.</span><span class="n">slonc_J</span><span class="w">      </span><span class="p">=</span><span class="w"> </span><span class="o">-</span><span class="mf">3e11</span><span class="p">;</span>
+<span class="n">problem</span><span class="p">.</span><span class="n">slonc_fixed</span><span class="w">  </span><span class="p">=</span><span class="w"> </span><span class="p">[</span><span class="nb">cosd</span><span class="p">(</span><span class="mi">20</span><span class="p">)</span><span class="w"> </span><span class="nb">sind</span><span class="p">(</span><span class="mi">20</span><span class="p">)</span><span class="w"> </span><span class="mi">0</span><span class="p">];</span>
+<span class="n">problem</span><span class="p">.</span><span class="n">slonc_P</span><span class="w">      </span><span class="p">=</span><span class="w"> </span><span class="mf">0.5669</span><span class="p">;</span>
+<span class="n">problem</span><span class="p">.</span><span class="n">slonc_lambda</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="mi">1</span><span class="p">;</span>
+<span class="n">problem</span><span class="p">.</span><span class="n">slonc_d</span><span class="w">      </span><span class="p">=</span><span class="w"> </span><span class="mf">3e-9</span><span class="p">;</span>
+</pre></div>
+</div>
+</section>
+<section id="slonczewski-torque-validation">
+<h2>Slonczewski torque validation<a class="headerlink" href="#slonczewski-torque-validation" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">slonczewski_test</span></code> uses single cells without exchange and demagnetization,
+with <span class="math notranslate nohighlight">\(\mathbf{p}\)</span> along <span class="math notranslate nohighlight">\(z\)</span> and no field, for which the polar angle
+follows</p>
+<div class="math notranslate nohighlight">
+\[\frac{d\theta}{dt} = -\frac{\gamma_0 b_J}{1 + \alpha_\mathrm{G}^2}
+\left[ \varepsilon(\cos\theta) + \alpha_\mathrm{G}\varepsilon' \right] \sin\theta,
+\qquad
+\frac{d\phi}{dt} = \frac{\gamma_0 b_J}{1 + \alpha_\mathrm{G}^2}
+\left[ \varepsilon' - \alpha_\mathrm{G}\varepsilon(\cos\theta) \right].\]</div>
+<p>For <span class="math notranslate nohighlight">\(\varepsilon' = 0\)</span> it has the closed solution
+<span class="math notranslate nohighlight">\((\Lambda^2 + 1) \ln \frac{\tan(\theta/2)}{\tan(\theta_0/2)} + (\Lambda^2 - 1)
+\ln \frac{\sin\theta}{\sin\theta_0} = -\gamma_0 b_J P \Lambda^2 t / (1 + \alpha_\mathrm{G}^2)\)</span>
+and <span class="math notranslate nohighlight">\(\phi - \phi_0 = \alpha_\mathrm{G} \ln \frac{\tan(\theta/2)}{\tan(\theta_0/2)}\)</span>.
+MagTense reproduces the closed solutions, and the numerical one for
+<span class="math notranslate nohighlight">\(\Lambda = 2\)</span>, <span class="math notranslate nohighlight">\(\varepsilon' = 0.1\)</span>, to <span class="math notranslate nohighlight">\(10^{-9}\)</span> rad, and mumax3
+to <span class="math notranslate nohighlight">\(7 \cdot 10^{-6}\)</span>, the precision of its single-precision arithmetic.
+With a uniaxial anisotropy along <span class="math notranslate nohighlight">\(\mathbf{p}\)</span> the torque makes
+<span class="math notranslate nohighlight">\(\mathbf{m} = -\mathbf{p}\)</span> unstable above
+<span class="math notranslate nohighlight">\(J_c = 2 \alpha_\mathrm{G} H_K e \mu_0 M_s d / (\hbar P \Lambda^2)\)</span>: the
+test finds <span class="math notranslate nohighlight">\(\mathbf{m}\)</span> at rest at <span class="math notranslate nohighlight">\(0.95 J_c\)</span> and switched at
+<span class="math notranslate nohighlight">\(1.05 J_c\)</span>. The test also covers the static tilt in a transverse field,
+a current and fixed layer per cell, the time profile and the refusals.</p>
+<p>The example <code class="docutils literal notranslate"><span class="pre">Slonczewski_nanopillar</span></code> compares a nanopillar, with exchange and
+demagnetization,
+with mumax3 for a precession of growing amplitude
+(<span class="math notranslate nohighlight">\(J = -10^{11}\ \mathrm{A/m^2}\)</span>, <span class="math notranslate nohighlight">\(\Lambda = 2\)</span>,
+<span class="math notranslate nohighlight">\(\varepsilon' = 0.05\)</span>) and a reversal
+(<span class="math notranslate nohighlight">\(J = -3 \cdot 10^{11}\ \mathrm{A/m^2}\)</span>, <span class="math notranslate nohighlight">\(\Lambda = 1\)</span>): the mean
+magnetization agrees to <span class="math notranslate nohighlight">\(5 \cdot 10^{-3}\)</span> over 2 ns, and the time at
+which <span class="math notranslate nohighlight">\(\langle m_x \rangle\)</span> crosses zero, 1.097 ns, to 0.06 %.</p>
+</section>
+<section id="skyrmion-under-current">
+<h2>Skyrmion under current<a class="headerlink" href="#skyrmion-under-current" title="Link to this heading"></a></h2>
+<p>The example <code class="docutils literal notranslate"><span class="pre">Skyrmion_current</span></code> drives a Néel skyrmion with the Zhang-Li torque and
+with the spin-orbit torque and compares its motion with mumax3 and with the
+Thiele equation. The film is periodic in <span class="math notranslate nohighlight">\(x\)</span> and <span class="math notranslate nohighlight">\(y\)</span>,
+<span class="math notranslate nohighlight">\(64 \times 64\)</span> nm of 1 nm cells, with <span class="math notranslate nohighlight">\(M_s = 580\)</span> kA/m,
+<span class="math notranslate nohighlight">\(A = 15\)</span> pJ/m, <span class="math notranslate nohighlight">\(D = 3\ \mathrm{mJ/m^2}\)</span> and
+<span class="math notranslate nohighlight">\(K_\mathrm{eff} = K_u - \mu_0 M_s^2/2\)</span> with <span class="math notranslate nohighlight">\(K_u = 0.8\ \mathrm{MJ/m^3}\)</span>
+instead of the demagnetization field; the skyrmion (radius 7.2 nm) is relaxed
+with the energy minimizer and driven along <span class="math notranslate nohighlight">\(x\)</span> for 0.4 ns with
+<span class="math notranslate nohighlight">\(\alpha_\mathrm{G} = 0.1\)</span>. Its centre is the centroid of
+<span class="math notranslate nohighlight">\((1 - m_z)/2\)</span>.</p>
+<p>For a rigid texture, projecting the Gilbert equation on its translations gives
+the Thiele equation</p>
+<div class="math notranslate nohighlight">
+\[(G - \alpha_\mathrm{G} D)\, \mathbf{v} = \gamma_0 \mathbf{F},
+\qquad
+G_{ij} = \int \mathbf{m}\cdot(\partial_i\mathbf{m}\times\partial_j\mathbf{m})\, dA,
+\quad
+D_{ij} = \int \partial_i\mathbf{m}\cdot\partial_j\mathbf{m}\, dA,
+\quad
+F_i = \int \mathbf{H}_\mathrm{torque}\cdot\partial_i\mathbf{m}\, dA,\]</div>
+<p>with the torque written as the field MagTense adds to the effective field. The
+test evaluates <span class="math notranslate nohighlight">\(G\)</span>, <span class="math notranslate nohighlight">\(D\)</span> and <span class="math notranslate nohighlight">\(\mathbf{F}\)</span> on the relaxed
+skyrmion.</p>
+<table class="docutils align-default">
+<colgroup>
+<col style="width: 30.0%" />
+<col style="width: 26.0%" />
+<col style="width: 26.0%" />
+<col style="width: 18.0%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>Current</p></th>
+<th class="head"><p><span class="math notranslate nohighlight">\(\mathbf{v}\)</span> MagTense [m/s]</p></th>
+<th class="head"><p><span class="math notranslate nohighlight">\(\mathbf{v}\)</span> mumax3 [m/s]</p></th>
+<th class="head"><p>Hall angle (Thiele)</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Zhang-Li, <span class="math notranslate nohighlight">\(\beta = 0\)</span></p></td>
+<td><p>(-19.488, 2.452)</p></td>
+<td><p>(-19.488, 2.452)</p></td>
+<td><p>172.83° (172.84°)</p></td>
+</tr>
+<tr class="row-odd"><td><p>Zhang-Li, <span class="math notranslate nohighlight">\(\beta = \alpha\)</span></p></td>
+<td><p>(-19.600, 0.002)</p></td>
+<td><p>(-19.600, 0.002)</p></td>
+<td><p>179.99° (180°)</p></td>
+</tr>
+<tr class="row-even"><td><p>Zhang-Li, <span class="math notranslate nohighlight">\(\beta = 2\alpha\)</span></p></td>
+<td><p>(-19.331, -2.353)</p></td>
+<td><p>(-19.331, -2.353)</p></td>
+<td><p>-173.06° (-173.06°)</p></td>
+</tr>
+<tr class="row-odd"><td><p>spin-orbit, <span class="math notranslate nohighlight">\(\theta_\mathrm{SH} = 0.1\)</span></p></td>
+<td><p>(-0.359, -2.855)</p></td>
+<td><p>(-0.359, -2.855)</p></td>
+<td><p>-97.17° (-97.16°)</p></td>
+</tr>
+</tbody>
+</table>
+<p>with <span class="math notranslate nohighlight">\(J = 4 \cdot 10^{11}\ \mathrm{A/m^2}\)</span>, <span class="math notranslate nohighlight">\(P = 0.5\)</span> for the
+Zhang-Li torque and <span class="math notranslate nohighlight">\(J = 5 \cdot 10^{10}\ \mathrm{A/m^2}\)</span>,
+<span class="math notranslate nohighlight">\(t_F = 1\)</span> nm for the spin-orbit torque. MagTense agrees with mumax3 to
+<span class="math notranslate nohighlight">\(2 \cdot 10^{-4}\)</span> of the speed and with the Thiele equation to 0.02° in
+the skyrmion Hall angle. The speeds are 0.8 to 1 % below the Thiele values in
+both codes: the finite-difference gradient moves a profile only a few cells wide
+slightly slower than the continuum one. With <span class="math notranslate nohighlight">\(\beta = \alpha\)</span> the
+skyrmion moves with the drift velocity <span class="math notranslate nohighlight">\(\mathbf{u}\)</span>, without a Hall
+angle, and reversing the current reverses the velocity.</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="micromag_sot.html" class="btn btn-neutral float-left" title="Spin-orbit torque" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="micromag_output.html" class="btn btn-neutral float-right" title="Micromagnetic output" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright MagTense Developers.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(false);
+      });
+  </script>  
+
+  <style>
+    /* Sidebar header (and topbar for mobile) */
+    .wy-side-nav-search, .wy-nav-top {
+      background: #404040;
+    }
+    /* Sidebar */
+    .wy-nav-side {
+      background: #404040;
+    }
+  </style>
+
+
+</body>
+</html>

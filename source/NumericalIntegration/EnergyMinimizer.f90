@@ -63,10 +63,10 @@ module EnergyMinimizer
     end interface
 
     !> Interface of the energy routine: the energy terms [J] of the state the field was last
-    !> evaluated at. Only the sum is used here; four terms are carried so the caller can reuse it.
+    !> evaluated at. Only the sum is used here; the terms are carried so the caller can reuse it.
     abstract interface
         subroutine energy_fct( E )
-            real,dimension(4),intent(out) :: E
+            real,dimension(5),intent(out) :: E
         end subroutine energy_fct
     end interface
 
@@ -163,7 +163,7 @@ module EnergyMinimizer
     real,dimension(:),allocatable :: t_out_fb
     real,dimension(:,:),allocatable :: y_fb
     real,dimension(n_hist) :: E_hist
-    real,dimension(4) :: E4
+    real,dimension(5) :: E4
     real :: E, E_best, tq_max, tq_rel, tq_best, tau, E_stop, lambda, umax
     real :: tq_stall, E_stall, tq_progress   !> stall exit: best torque of the descent, its energy, and the best at the last progress
     real :: tqc_max                          !> largest preconditioned torque c_i |tq_i| (the plain one without a preconditioner)

@@ -1,0 +1,7 @@
+% Minimum of the spin-wave dispersion f(k) in the stripe with interfacial DMI and the dipolar field, from
+% Cortes-Ortuno et al., New J. Phys. 20, 113015 (2018). Rows: theory, Fidimag, OOMMF, mumax3.
+% Columns: k [1/m], f [Hz].
+-1.036e+08	1.241e+10
+-1.007e+08	1.217e+10
+-1.001e+08	1.218e+10
+-1.014e+08	1.252e+10

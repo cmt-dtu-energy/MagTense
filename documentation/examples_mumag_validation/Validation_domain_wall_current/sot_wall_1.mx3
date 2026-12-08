@@ -1,0 +1,19 @@
+SetGridSize(600, 4, 1)
+SetCellSize(2e-9, 2e-9, 1e-9)
+SetPBC(0, 4, 0)
+Msat = 580000.0
+Aex = 1.5e-11
+Ku1 = 600000.0
+anisU = vector(0, 0, 1)
+Dind = 0.001909859317102744
+alpha = 0.3
+EnableDemag = false
+m = TwoDomain(0, 0, 1, -1, 0, 0, 0, 0, -1).transl(400e-9, 0, 0)
+minimize()
+Pol = 0.1
+Lambda = 1
+EpsilonPrime = 0
+FixedLayer = vector(0, 1, 0)
+J = vector(0, 0, 1740952255367.856)
+tableautosave(5e-12)
+run(1e-9)

@@ -50,7 +50,7 @@ plt.rcParams['text.latex.preamble'] = r'\usepackage{physics}'
 
 # Constants of nature
 mu0 = 4*np.pi * 1e-7        # Vacuum permeability [N/A^2]
-gamma = 2.21*1e5            # Gyromagnetic ratio [rad*m / (A*s)]
+gamma0 = 2.21*1e5           # Gyromagnetic ratio [rad*m / (A*s)]
 kB = 1.380649e-23           # Boltzmann's constant [J/K] (CODATA 2018, exact by definition)
 
 # Random number seed
@@ -66,7 +66,9 @@ Ms = Ms/mu0         # [A/m]
 # a hard failure ("step size too small for the machine precision"). At 1e-24 J/m the exchange field
 # is ~1e-8 A/m against a thermal field of ~1e4 A/m, i.e. twelve orders of magnitude down.
 Aex = 1e-24         # Exchange constant in magnetic region [J/m]
-eta = alpha/(1 + alpha**2) * gamma  # Damping constant [m/(A*s)]
+# Landau-Lifshitz constants of the LLG equation with gamma0 and alpha [m/(A*s)]
+gamma = gamma0/(1 + alpha**2)       # Precession constant
+eta = alpha/(1 + alpha**2) * gamma0  # Damping constant
 K = 0               # Uniaxial anisotropy in magnetic region [J/m^3]
 # External field along z [A/m]. At zero the moments randomise into a uniform distribution on
 # the sphere, which is the diffusion test below. At a finite field they instead settle into the
@@ -85,7 +87,7 @@ V = a*b*c
 
 # For the analytical formula
 nOrder = 20     # The highest order of Legendre polynomial included
-D_LLG = alpha * gamma * kB * T / (mu0 * (1+alpha**2) * Ms * V)    # Diffusion constant (inverse Néel time) [1/s]
+D_LLG = alpha * gamma0 * kB * T / (mu0 * (1+alpha**2) * Ms * V)    # Diffusion constant (inverse Néel time) [1/s]
 # D_LLG = D_LLG * 1.1
 
 # Timestepping
@@ -126,10 +128,11 @@ Ndata = 8    # Number of times at which to compare simulation and theory
 # sphere; the third only applies at Hext > 0, where the equilibrium is the Langevin distribution.
 D_tol = (0.7, 1.4)      # Allowed range of D_simulated / D_LLG
 TV_tol = 0.15           # Allowed total variation distance between simulated and analytical P(theta)
-# MagTense diffuses about 18 % faster than D_LLG, i.e. as if the temperature were 1.18*T, and the
-# mean magnetisation in a field is low by the corresponding amount: at Hext = 1e4 A/m the measured
-# <mz> = 0.540 sits at the Langevin value for 1.185*T (0.544) rather than for T (0.602). The
-# tolerance leaves room for that known offset plus the sampling noise.
+# MagTense diffuses about 16 % faster than D_LLG, i.e. as if the temperature were 1.16*T, and the
+# mean magnetisation in a field is low by a similar amount: at Hext = 1e4 A/m the measured
+# <mz> = 0.545 is the Langevin value for 1.18*T rather than for T (0.602). The thermal prefactor
+# used before December 2026 added about 2 % to both (it gave 18 % and <mz> = 0.540); the rest of
+# the offset has another cause. The tolerance leaves room for it plus the sampling noise.
 Langevin_tol = 0.10     # Allowed deviation of <mz> from the Langevin value, only used if Hext > 0
 
 # Micromagnetic solver settings

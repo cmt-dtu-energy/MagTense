@@ -1,0 +1,15 @@
+SetGridSize(1, 1, 1)
+SetCellSize(5e-9, 5e-9, 1e-9)
+Msat = 1e6
+Aex = 0
+alpha = 0.5
+EnableDemag = false
+B_ext = vector(0.12566370614359174, 0, 0)
+Pol = 0.1
+Lambda = 1
+EpsilonPrime = 0
+FixedLayer = vector(0, 1, 0)
+J = vector(0, 0, 1e12)
+m = uniform(1, 0, 0.1)
+run(10e-9)
+print("MZ", m.comp(2).average(), "MY", m.comp(1).average())

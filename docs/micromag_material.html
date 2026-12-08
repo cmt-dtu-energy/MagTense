@@ -64,10 +64,13 @@
 </ul>
 </li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_exchange.html">Exchange interaction</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_dmi.html">Dzyaloshinskii-Moriya interaction</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_demag.html">Demagnetization field</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_solvers.html">Solvers and time integration</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_pbc.html">Periodic boundaries and macrogeometry</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_thermal.html">Thermal fluctuations</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_sot.html">Spin-orbit torque</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_stt.html">Spin-transfer torque</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_output.html">Micromagnetic output</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_parameters.html">Micromagnetic parameter reference</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_examples.html">Micromagnetic examples and validation</a></li>
@@ -164,12 +167,15 @@ two, which can be overridden as seen in
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">alpha</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">alpha</span></code></p></td>
 <td><p>m/(A s)</p></td>
-<td><p>Damping constant of the Landau-Lifshitz equation.</p></td>
+<td><p>Damping constant of the Landau-Lifshitz equation, see
+<a class="reference internal" href="micromagnetism.html#gilbert-damping-and-the-landau-lifshitz-parameters"><span class="std std-ref">Gilbert damping and the Landau-Lifshitz parameters</span></a>.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">gamma</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gamma</span></code></p></td>
 <td><p>m/(A s)</p></td>
-<td><p>Precession constant. Set to zero to remove precession.</p></td>
+<td><p>Precession constant of the Landau-Lifshitz equation, not the
+gyromagnetic ratio itself unless the damping is small. Set to zero to
+remove precession.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">temperature</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">T</span></code></p></td>

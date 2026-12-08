@@ -55,14 +55,18 @@
 <li class="toctree-l2"><a class="reference internal" href="micromag_grid.html">Grids and meshes</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_material.html">Material parameters</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_exchange.html">Exchange interaction</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_dmi.html">Dzyaloshinskii-Moriya interaction</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_demag.html">Demagnetization field</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_solvers.html">Solvers and time integration</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_pbc.html">Periodic boundaries and macrogeometry</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_thermal.html">Thermal fluctuations</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_sot.html">Spin-orbit torque</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_stt.html">Spin-transfer torque</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_output.html">Micromagnetic output</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_parameters.html">Micromagnetic parameter reference</a></li>
 <li class="toctree-l2 current"><a class="current reference internal" href="#">Micromagnetic examples and validation</a><ul>
 <li class="toctree-l3"><a class="reference internal" href="#mumag-standard-problems">muMag standard problems</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#dmi-and-spin-torque-examples">DMI and spin-torque examples</a></li>
 <li class="toctree-l3"><a class="reference internal" href="#feature-tests">Feature tests</a></li>
 <li class="toctree-l3"><a class="reference internal" href="#other-examples">Other examples</a></li>
 <li class="toctree-l3"><a class="reference internal" href="#running-the-test-suites">Running the test suites</a></li>
@@ -244,11 +248,78 @@ Landau-Lifshitz relaxation and the <a class="reference internal" href="micromag_
 switching fields, the energies and the number of field evaluations each method
 needed.</p>
 </section>
+<section id="dmi-and-spin-torque-examples">
+<h2>DMI and spin-torque examples<a class="headerlink" href="#dmi-and-spin-torque-examples" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<colgroup>
+<col style="width: 16.0%" />
+<col style="width: 42.0%" />
+<col style="width: 42.0%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>Example</p></th>
+<th class="head"><p>Matlab</p></th>
+<th class="head"><p>Python</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>DMI standard problems</p></td>
+<td><p><a class="reference external" href="https://github.com/cmt-dtu-energy/MagTense/blob/master/matlab/examples/Micromagnetism/DMI_standard_problem/DMI_standard_problem.m">DMI_standard_problem.m</a></p></td>
+<td><p><a class="reference external" href="https://github.com/cmt-dtu-energy/MagTense/blob/master/python/examples/micromagnetism/DMI_standard_problem/dmi_standard_problem.py">dmi_standard_problem.py</a></p></td>
+</tr>
+<tr class="row-odd"><td><p>Domain walls under current</p></td>
+<td><p><a class="reference external" href="https://github.com/cmt-dtu-energy/MagTense/blob/master/matlab/examples/Micromagnetism/Domain_wall_current/Domain_wall_current.m">Domain_wall_current.m</a></p></td>
+<td><p><a class="reference external" href="https://github.com/cmt-dtu-energy/MagTense/blob/master/python/examples/micromagnetism/Domain_wall_current/domain_wall_current.py">domain_wall_current.py</a></p></td>
+</tr>
+<tr class="row-even"><td><p>Slonczewski nanopillar</p></td>
+<td><p><a class="reference external" href="https://github.com/cmt-dtu-energy/MagTense/blob/master/matlab/examples/Micromagnetism/Slonczewski_nanopillar/Slonczewski_nanopillar.m">Slonczewski_nanopillar.m</a></p></td>
+<td><p><a class="reference external" href="https://github.com/cmt-dtu-energy/MagTense/blob/master/python/examples/micromagnetism/Slonczewski_nanopillar/slonczewski_nanopillar.py">slonczewski_nanopillar.py</a></p></td>
+</tr>
+<tr class="row-odd"><td><p>Skyrmion under current</p></td>
+<td><p><a class="reference external" href="https://github.com/cmt-dtu-energy/MagTense/blob/master/matlab/examples/Micromagnetism/Skyrmion_current/Skyrmion_current.m">Skyrmion_current.m</a></p></td>
+<td><p><a class="reference external" href="https://github.com/cmt-dtu-energy/MagTense/blob/master/python/examples/micromagnetism/Skyrmion_current/skyrmion_current.py">skyrmion_current.py</a></p></td>
+</tr>
+</tbody>
+</table>
+<ul class="simple">
+<li><p><strong>DMI standard problems</strong> - the four problems of Cortés-Ortuño <em>et al.</em>
+(New J. Phys. 20, 113015, 2018): the tilt at the ends of a wire against the
+boundary value problem of the paper, the skyrmion in a disk on tetrahedra
+and prisms, the skyrmion in a FeGe cylinder, and the spin-wave dispersion
+of a stripe, with interfacial and bulk DMI. See <a class="reference internal" href="micromag_dmi.html#dmi-validation"><span class="std std-ref">DMI validation</span></a>.</p></li>
+<li><p><strong>Domain walls under current</strong> - a domain wall in a perpendicular strip
+driven by the damping-like spin-orbit torque (Néel wall, interfacial DMI)
+and by the Zhang-Li torque (with and without DMI): the velocity against
+mumax3 and against the one-dimensional model. See
+<a class="reference internal" href="micromag_sot.html#spin-orbit-torque-validation"><span class="std std-ref">Spin-orbit torque validation</span></a> and <a class="reference internal" href="micromag_stt.html#spin-transfer-torque-validation"><span class="std std-ref">Spin-transfer torque validation</span></a>.</p></li>
+<li><p><strong>Slonczewski nanopillar</strong> - the free layer of a nanopillar with exchange
+and demagnetization under the Slonczewski torque: a precession of growing
+amplitude and a reversal, against mumax3. See
+<a class="reference internal" href="micromag_stt.html#slonczewski-torque-validation"><span class="std std-ref">Slonczewski torque validation</span></a>.</p></li>
+<li><p><strong>Skyrmion under current</strong> - a Néel skyrmion driven by the Zhang-Li torque
+(<span class="math notranslate nohighlight">\(\beta = 0\)</span>, <span class="math notranslate nohighlight">\(\alpha\)</span>, <span class="math notranslate nohighlight">\(2\alpha\)</span>) and by the spin-orbit
+torque: the velocity against mumax3, the skyrmion Hall angle against the
+Thiele equation, no Hall angle for <span class="math notranslate nohighlight">\(\beta = \alpha\)</span>, and the reversed
+current. See <a class="reference internal" href="micromag_stt.html#skyrmion-under-current"><span class="std std-ref">Skyrmion under current</span></a>.</p></li>
+</ul>
+<p>These take <code class="docutils literal notranslate"><span class="pre">ShowTheResult</span></code> (Matlab, default true) or <code class="docutils literal notranslate"><span class="pre">plotting</span></code> and
+<code class="docutils literal notranslate"><span class="pre">figpath</span></code> (Python, plotting by default when run as a script) and
+<code class="docutils literal notranslate"><span class="pre">use_CUDA</span></code> / <code class="docutils literal notranslate"><span class="pre">cuda</span></code> (default true, as for the standard problems; set it
+to false with the CPU build, or run the Python scripts with the word
+<code class="docutils literal notranslate"><span class="pre">cpu</span></code>). Each returns the list of checks that the test suites apply. The
+results of mumax3 and the values of the paper they are compared with are
+tabulated in <code class="docutils literal notranslate"><span class="pre">documentation/examples_mumag_validation</span></code> (folders
+<code class="docutils literal notranslate"><span class="pre">Validation_DMI_standard_problem</span></code>, <code class="docutils literal notranslate"><span class="pre">Validation_domain_wall_current</span></code>,
+<code class="docutils literal notranslate"><span class="pre">Validation_Slonczewski</span></code> and <code class="docutils literal notranslate"><span class="pre">Validation_skyrmion_current</span></code>), together
+with the mumax3 input files that produced them; MagTense never runs another
+code.</p>
+</section>
 <section id="feature-tests">
 <h2>Feature tests<a class="headerlink" href="#feature-tests" title="Link to this heading"></a></h2>
 <p>These live in <code class="docutils literal notranslate"><span class="pre">matlab/examples/Micromagnetism/MagTense_tests</span></code> and in
-<code class="docutils literal notranslate"><span class="pre">python/examples/micromagnetism/MagTense_tests</span></code>, and each of them compares
-against an analytical result rather than against a reference simulation.</p>
+<code class="docutils literal notranslate"><span class="pre">python/examples/micromagnetism/MagTense_tests</span></code>. Most of them compare
+against an analytical result; where one compares with another code, that
+code’s results are read from <code class="docutils literal notranslate"><span class="pre">documentation/examples_mumag_validation</span></code>.</p>
 <table class="docutils align-default">
 <colgroup>
 <col style="width: 26.0%" />
@@ -268,19 +339,86 @@ whole setup is rotated so that the axis of periodicity becomes x, y and
 z in turn, which validates all three directions. Two further spacings
 act as controls. See <a class="reference internal" href="micromag_pbc.html#macrogeometry"><span class="std std-ref">Macrogeometry</span></a>.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">periodic_exchange_test</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">macrogeometry_supercell_test</span></code></p></td>
+<td><p>The gapless macrogeometry, with <code class="docutils literal notranslate"><span class="pre">shiftVec</span></code> equal to <code class="docutils literal notranslate"><span class="pre">grid_L</span></code>. The
+demagnetization field of a periodic domain has to match, cell by cell,
+that of the central block of an explicitly replicated supercell. This
+is checked along x, y and z separately and along all three at once,
+for both the point and the cell-averaged tensor. The test also checks
+that a <code class="docutils literal notranslate"><span class="pre">shiftVec</span></code> which makes the copies overlap is rejected. See
+<a class="reference internal" href="micromag_pbc.html#macrogeometry"><span class="std std-ref">Macrogeometry</span></a>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">periodic_exchange_test</span></code></p></td>
 <td><p>Periodic exchange coupling, on a uniform grid, on an unstructured mesh
 and on a grain mesh. Exchange-coupled moments across the periodic
 boundary must end up identical. See
 <a class="reference internal" href="micromag_pbc.html#periodic-exchange-boundaries"><span class="std std-ref">Periodic exchange boundaries</span></a>.</p></td>
 </tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">avgprism_farfield_test</span></code></p></td>
+<td><p>The volume-averaged prism-prism tensor of two cubes from touching to
+200 cells apart, along an axis and a generic direction, against a
+16-point Gauss average of the point tensor. See
+<a class="reference internal" href="micromag_demag.html#cell-averaged-versus-point-evaluated-tensor"><span class="std std-ref">Cell-averaged versus point-evaluated tensor</span></a>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">prism_directlaplacian_test</span></code></p></td>
+<td><p>The Direct Laplacian exchange operator on uniform, graded and grain
+prism meshes, exact for linear fields. See
+<a class="reference internal" href="micromag_exchange.html#exchange-on-unstructured-meshes"><span class="std std-ref">Exchange on unstructured meshes</span></a>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">tetra_exchange_test</span></code></p></td>
+<td><p>The exchange field on Kuhn and jittered tetrahedral meshes against an
+analytical helix. See <a class="reference internal" href="micromag_exchange.html#exchange-on-unstructured-meshes"><span class="std std-ref">Exchange on unstructured meshes</span></a>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">unstructured_exchange_test</span></code></p></td>
+<td><p>The cell Hessian exchange operator on irregular tetrahedra and prisms
+against fields with a known Laplacian: free surfaces, periodic
+boundaries and a curved boundary, with the error falling under
+refinement. See
+<a class="reference internal" href="micromag_exchange.html#exchange-on-unstructured-meshes"><span class="std std-ref">Exchange on unstructured meshes</span></a>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">symmetric_exchange_test</span></code></p></td>
+<td><p>The symmetric Sushi operator on the same meshes: symmetry, constants in
+the kernel, no growing modes, the 7-point Laplacian on uniform prisms,
+conservation and decay of the exchange energy, and the interface
+exchange <code class="docutils literal notranslate"><span class="pre">A_int</span></code>. See <a class="reference internal" href="micromag_exchange.html#exchange-across-a-material-interface"><span class="std std-ref">Exchange across a material interface</span></a>.</p></td>
+</tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">shape_correction_test</span></code></p></td>
-<td><p>Both the shape anisotropy (shape-dependent demagnetisation) and the magnetocrystalline anisotropy give uniaxial anisotropy energies. The shape correction field rewrites the shape anisotropy so it precisely cancels the magnetocrystalline contribution. Consequently, in a successful test the magnetization stays put. See
-<a class="reference internal" href="micromag_pbc.html#sample-shape-correction"><span class="std std-ref">Sample shape correction</span></a>.</p></td>
+<td><p>Both the shape anisotropy (shape-dependent demagnetisation) and the magnetocrystalline anisotropy give uniaxial anisotropy energies. The shape correction field rewrites the shape anisotropy so it precisely cancels the magnetocrystalline contribution. Consequently, in a successful test the magnetization stays put. A second
+check uses an unstructured mesh refined at one end. For a uniform
+magnetization, the corrected field there must equal the field of the
+sample exactly. See <a class="reference internal" href="micromag_pbc.html#sample-shape-correction"><span class="std std-ref">Sample shape correction</span></a>.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">temperature_test</span></code></p></td>
 <td><p>Thermal fluctuations against the analytical angular diffusion of
 non-interacting moments. See <a class="reference internal" href="micromag_thermal.html#thermal-fluctuations"><span class="std std-ref">Thermal fluctuations</span></a>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">dmi_test</span></code></p></td>
+<td><p>Interfacial and bulk DMI on prisms, tetrahedra and the uniform grid:
+energy and field of smooth states, the symmetry of the operator, the
+separate DMI energy, the tilt at a free edge and the kink where
+<span class="math notranslate nohighlight">\(D\)</span> jumps against their analytical profiles, and the uniform
+grid against unstructured prisms. See
+<a class="reference internal" href="micromag_dmi.html#dzyaloshinskii-moriya-interaction"><span class="std std-ref">Dzyaloshinskii-Moriya interaction</span></a>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">sot_test</span></code></p></td>
+<td><p>Spin-orbit torque on non-interacting moments against closed solutions:
+static tilt, field-like term, decay and precession, a current per
+cell, the polarization given with <code class="docutils literal notranslate"><span class="pre">sot_sigma</span></code>, the time profile and
+the surface-current helper. See
+<a class="reference internal" href="micromag_sot.html#spin-orbit-torque"><span class="std std-ref">Spin-orbit torque</span></a>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">stt_test</span></code></p></td>
+<td><p>Zhang-Li spin-transfer torque on a spin helix against its closed
+solution on the uniform grid, prisms and tetrahedra, the direction of
+the current, a current per cell and the time profile. See
+<a class="reference internal" href="micromag_stt.html#spin-transfer-torque"><span class="std std-ref">Spin-transfer torque</span></a>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">slonczewski_test</span></code></p></td>
+<td><p>Slonczewski spin-transfer torque on non-interacting moments against
+closed solutions and mumax3, for <span class="math notranslate nohighlight">\(\Lambda = 1\)</span> and 2 and with
+<span class="math notranslate nohighlight">\(\varepsilon'\)</span>, the static tilt, the switching threshold, a
+current and fixed layer per cell and the time profile. See
+<a class="reference internal" href="micromag_stt.html#slonczewski-torque-validation"><span class="std std-ref">Slonczewski torque validation</span></a>.</p></td>
 </tr>
 </tbody>
 </table>

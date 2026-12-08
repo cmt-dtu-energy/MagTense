@@ -72,6 +72,14 @@ implicit none
             real(c_double),dimension(*),intent(in) :: vals
         end function cu_exchange_init
 
+        function cu_exchange_dmi_init( n3, nnz, rowptr, cols, vals ) bind(C, name="cu_exchange_dmi_init")
+            use, intrinsic :: iso_c_binding, only: c_int, c_double
+            integer(c_int) :: cu_exchange_dmi_init
+            integer(c_int),intent(in) :: n3, nnz
+            integer(c_int),dimension(*),intent(in) :: rowptr, cols
+            real(c_double),dimension(*),intent(in) :: vals
+        end function cu_exchange_dmi_init
+
         function cu_exchange_apply( Mx, My, Mz, Hx, Hy, Hz ) bind(C, name="cu_exchange_apply")
             use, intrinsic :: iso_c_binding, only: c_int, c_double
             integer(c_int) :: cu_exchange_apply
@@ -244,11 +252,15 @@ implicit none
     !> @param[in] scale the row scaling, size n
     !> @param[out] status 0: on the GPU, 1: disabled by MAGTENSE_EXCHANGE_GPU=0, <0: failed (the CPU is used)
     !> @param[out] nnz the number of non-zeros of the operator
-    subroutine cudaExchangeInit( A, scale, status, nnz )
+    !> @param[in] dmi optional; when true A is the DMI operator (3n x 3n on [mx; my; mz], scale of
+    !> size 3n), uploaded next to an exchange operator that is already on the GPU; its field is
+    !> then added to the exchange field by cudaExchangeApply
+    subroutine cudaExchangeInit( A, scale, status, nnz, dmi )
     use, intrinsic :: iso_c_binding, only : c_f_pointer, c_double
     type(sparse_matrix_t),intent(in) :: A
     real(DP),dimension(:),intent(in) :: scale
     integer,intent(out) :: status, nnz
+    logical,intent(in),optional :: dmi
 
     integer :: stat, indexing, nrows, ncols, base, i, j, k
     type(c_ptr) :: rs_c, re_c, ci_c, v_c
@@ -256,6 +268,7 @@ implicit none
     real(DP),pointer :: v(:)
     integer(c_int),dimension(:),allocatable :: rowptr, cols
     real(c_double),dimension(:),allocatable :: vals
+    logical :: isDmi
 
     nnz = 0
     stat = mkl_sparse_d_export_csr( A, indexing, nrows, ncols, rs_c, re_c, ci_c, v_c )
@@ -282,11 +295,18 @@ implicit none
         rowptr(i+1) = k
     enddo
 
-    status = cu_exchange_init( nrows, nnz, rowptr, cols, vals )
+    isDmi = .false.
+    if ( present(dmi) ) isDmi = dmi
+    if ( isDmi ) then
+        status = cu_exchange_dmi_init( nrows, nnz, rowptr, cols, vals )
+    else
+        status = cu_exchange_init( nrows, nnz, rowptr, cols, vals )
+    endif
     deallocate( rowptr, cols, vals )
     end subroutine cudaExchangeInit
 
-    !> H = scale * A_exch * M on the GPU for the three components; status 0 on success
+    !> H = scale * A_exch * M on the GPU for the three components, plus the DMI field when its
+    !> operator has been uploaded; status 0 on success
     subroutine cudaExchangeApply( Mx, My, Mz, Hx, Hy, Hz, status )
     real(DP),dimension(:),intent(in) :: Mx, My, Mz
     real(DP),dimension(:),intent(inout) :: Hx, Hy, Hz

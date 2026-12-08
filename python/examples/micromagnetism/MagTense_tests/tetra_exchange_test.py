@@ -3,7 +3,7 @@
 A helix m = (cos kx, sin kx, 0) has the exact exchange field H_exc = -(2A/(mu0 Ms)) k^2 m, and it
 satisfies the Neumann condition on the faces normal to y and z. MagTense builds the exchange
 operator of a tetrahedral mesh itself (mesh analysis plus the Direct Laplacian with a quadratic
-face fit, selected explicitly since the default for tetrahedra is now 'cellhessian'); the field it returns at t = 0 is compared with the exact one on the elements at least
+face fit, selected explicitly since the default for tetrahedra is 'sushi'); the field it returns at t = 0 is compared with the exact one on the elements at least
 10 nm from the two x ends of a 50 nm cube.
 
 Meshes: the Kuhn mesh of magtense.utils.create_tetra_mesh (six tetrahedra per cube) and the same

@@ -673,7 +673,7 @@ function Pi2_int = Pi2_int(s, rp, phip, zp, r, phi, z, a, b, c, d, e, use_matlab
     % and then from phi-pi to the limit, which will be at 2*(phi-pi)+(angle_arr(i)-pi). 
     % In that way we avoid the singularity.
     % Thus we can define the following angle if (phi1-phi < -pi) then
-    % phi1_new = ((phi1-phi)-pi)+(phi-pi) and phi2_new = phi2
+    % phi1_new = ((phi1-phi)+pi)+(phi+pi) = phi1+2*pi and phi2_new = phi2
     % and if (phi2-phi > pi) then phi1_new=phi1 and phi2_new = ((phi2-phi)-pi)+(phi-pi); 
     % and then integrate as follows
     %     q_z1_ana_part_1 = -((analytical_z0(Ro, phi+pi  , -Height/2, r, phi, z, M_mag, theta_M, phi_M, slice) - analytical_z0(Ro, phi1_new, -Height/2, r, phi, z, M_mag, theta_M, phi_M, slice)) ...
@@ -691,10 +691,16 @@ function Pi2_int = Pi2_int(s, rp, phip, zp, r, phi, z, a, b, c, d, e, use_matlab
     % integral above evaluated at phi+pi. But that additional factor is
     % then only the Pi2p_int and Pi2n_int terms as the other terms are included in the phi1 and phi2 limits!
     % As we need both the phi+pi and phi-pi, we must add Pi2p_int and Pi2n_int
-    % twice. And they must be substrated because of the minus sign above.
-    if (phip-phi < -pi) || (phip-phi > pi)
+    % twice, with the sign given below.
+    % Correction: P2 jumps by +2*Pi2_int_full when phip-phi increases
+    % through +pi and by -2*Pi2_int_full when it decreases through -pi, so
+    % the factor is subtracted above phi+pi and added below phi-pi
+    % (corrigendum to Bjork, JMMM 632 (2025) 173519, Eq. 23).
+    if (phip-phi > pi)
         Pi2_int = Pi2_int - 2*Pi2_int_full(s, rp, phip, zp, r, phi, z, a, b, c, d, e, use_matlab);
-    end  
+    elseif (phip-phi < -pi)
+        Pi2_int = Pi2_int + 2*Pi2_int_full(s, rp, phip, zp, r, phi, z, a, b, c, d, e, use_matlab);
+    end
 end
 
 function Pi2_int_full = Pi2_int_full(s, rp, phip, zp, r, phi, z, a, b, c, d, e, use_matlab)

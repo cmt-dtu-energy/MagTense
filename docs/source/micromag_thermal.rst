@@ -41,15 +41,35 @@ normal distribution with zero mean and standard deviation
 
 .. math::
 
-    \sigma_i = \sqrt{\frac{2 k_B T_i \, \alpha_\mathrm{G}}
-                          {\mu_0 \gamma \, V_i \, M_{s,i} \, \Delta t}},
+    \sigma_i = \sqrt{\frac{2 k_B T_i \, \alpha}
+                          {\mu_0 \left( \gamma^2 + \alpha^2 \right) V_i \, M_{s,i} \, \Delta t}},
 
-where :math:`V_i` is the volume of the cell, :math:`\Delta t` is the spacing of
-the integration time grid, :math:`k_B` is Boltzmann's constant and
-:math:`\alpha_\mathrm{G}` is the dimensionless Gilbert damping, recovered from
-the Landau-Lifshitz damping constant :math:`\alpha` as the root
-:math:`\alpha_\mathrm{G} \leq 1` of
-:math:`\alpha_\mathrm{G}^2 - (\gamma/\alpha)\alpha_\mathrm{G} + 1 = 0`.
+where :math:`\gamma` and :math:`\alpha` are the two constants of the
+Landau-Lifshitz equation (see :ref:`The equation that is solved`),
+:math:`V_i` is the volume of the cell, :math:`\Delta t` is the spacing of
+the integration time grid and :math:`k_B` is Boltzmann's constant. This is the
+fluctuation-dissipation relation of the Landau-Lifshitz form, in which the
+random field enters both the precession and the damping term: it makes the
+Boltzmann distribution at :math:`T_i` the equilibrium of the equation that is
+actually integrated, whatever :math:`\gamma` and :math:`\alpha` are, including
+:math:`\gamma = 0`. With the LLG parameters of
+:ref:`Gilbert damping and the Landau-Lifshitz parameters`,
+:math:`\alpha/(\gamma^2 + \alpha^2) = \alpha_\mathrm{G}/\gamma_0`, which is
+Brown's result :math:`\sigma^2 = 2 k_B T \alpha_\mathrm{G} / (\mu_0 \gamma_0 V M_s \Delta t)`.
+
+The variance is fixed for the whole solve. With a tabulated damping
+(``alpha`` = 0, see ``alphat``) the damping at the first time is used, and the
+solver says so if the table is not constant.
+
+.. note::
+   Versions before December 2026 used
+   :math:`\alpha_\mathrm{G}/\gamma` in place of :math:`\alpha/(\gamma^2 + \alpha^2)`,
+   with :math:`\alpha_\mathrm{G}` recovered from
+   :math:`\alpha = \gamma\,\alpha_\mathrm{G}/(1 + \alpha_\mathrm{G}^2)`. That
+   made the effective temperature too high by about
+   :math:`2(\alpha/\gamma)^2` (0.08 % at :math:`\alpha/\gamma = 0.02`, 2 % at
+   0.1, 21 % at 0.3), and the field NaN for :math:`\alpha > \gamma/2`, for
+   :math:`\gamma = 0` and with a tabulated damping.
 
 Two consequences of the :math:`1/\sqrt{\Delta t}` factor are worth keeping in
 mind:
@@ -113,7 +133,9 @@ corresponding diffusion problem,
     P(t, \theta) = \sin\theta \sum_{n=0}^{\infty} \frac{2n+1}{2}
         P_n(\cos\theta) \, e^{-n(n+1) D_\mathrm{LLG} t},
 
-and it extracts the diffusion constant from
+with :math:`D_\mathrm{LLG} = k_B T \alpha / (\mu_0 M_s V)`, which is
+:math:`k_B T \gamma_0 \alpha_\mathrm{G} / ((1 + \alpha_\mathrm{G}^2) \mu_0 M_s V)`
+for LLG parameters, and it extracts the diffusion constant from
 :math:`\langle \cos\theta \rangle = e^{-2 D t}`. Since the cells are
 independent, the N cells are N samples of the same random walk, so the
 comparison is a Monte-Carlo one and its tolerances are set by sampling noise

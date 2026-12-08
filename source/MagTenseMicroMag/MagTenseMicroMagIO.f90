@@ -28,6 +28,8 @@
         mwPointer :: A0ProblemPtr, MsProblemPtr, K0ProblemPtr, K1ProblemPtr, K2ProblemPtr, gammaProblemPtr, alpha0ProblemPtr
         mwPointer :: nPhaseProblemPtr, phaseIdProblemPtr, AIntProblemPtr
         real(DP),dimension(:),allocatable :: A_int_flat
+        mwPointer :: dmiProblemPtr
+        real(DP),dimension(3) :: sot_vec
         real(DP),dimension(:),allocatable :: phase_id_real
         integer :: ip, jp
         mwPointer :: ntProblemPtr, m0ProblemPtr, HextProblemPtr, alphaProblemPtr, tProblemPtr, useCudaPtr, useCVODEPtr, usePassExchPtr, useAvgNProblemPtr
@@ -205,6 +207,201 @@
                     call displayGUIMessage( 'MagTense: the interface exchange table must be symmetric' )
                     call abortMagTense( 'loadMicroMagProblem: A_int is not symmetric' )
                 endif
+            endif
+        endif
+        !-----------------------------------------------------------------------------------
+
+        !----------------- DMI (interfacial and bulk), optional as well ---------------------
+        !The two constants are one value or one value per tile; the size is checked when the
+        !operator is built (ComputeExchangeTerm3D)
+        if ( allocated(problem%dmi_D) ) deallocate( problem%dmi_D )
+        if ( allocated(problem%dmi_D_bulk) ) deallocate( problem%dmi_D_bulk )
+        problem%dmi_n = [0.0_DP, 0.0_DP, 1.0_DP]
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(109) )
+        if ( dmiProblemPtr .ne. 0 ) then
+            sx = mxGetM( dmiProblemPtr ) * mxGetN( dmiProblemPtr )
+            if ( sx .gt. 0 ) then
+                allocate( problem%dmi_D(sx) )
+                call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%dmi_D, sx )
+            endif
+        endif
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(110) )
+        if ( dmiProblemPtr .ne. 0 ) then
+            sx = 3
+            call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%dmi_n, sx )
+        endif
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(111) )
+        if ( dmiProblemPtr .ne. 0 ) then
+            sx = mxGetM( dmiProblemPtr ) * mxGetN( dmiProblemPtr )
+            if ( sx .gt. 0 ) then
+                allocate( problem%dmi_D_bulk(sx) )
+                call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%dmi_D_bulk, sx )
+            endif
+        endif
+
+        !----------------- Spin-orbit torque, optional as well ------------------------------
+        !sot_J is one vector for all tiles or ntot x 3; sot_profile is nt x 2 (time, factor)
+        if ( allocated(problem%sot_J) ) deallocate( problem%sot_J )
+        if ( allocated(problem%sot_profile) ) deallocate( problem%sot_profile )
+        problem%sot_theta = 0.0_DP
+        problem%sot_xi = 0.0_DP
+        problem%sot_tF = 0.0_DP
+        problem%sot_n = [0.0_DP, 0.0_DP, 1.0_DP]
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(112) )
+        if ( dmiProblemPtr .ne. 0 ) then
+            sx = mxGetM( dmiProblemPtr ) * mxGetN( dmiProblemPtr )
+            allocate( problem%sot_J(ntot,3) )
+            if ( sx .eq. 3 ) then
+                call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), sot_vec, sx )
+                problem%sot_J(:,1) = sot_vec(1)
+                problem%sot_J(:,2) = sot_vec(2)
+                problem%sot_J(:,3) = sot_vec(3)
+            elseif ( sx .eq. 3*ntot .and. mxGetN( dmiProblemPtr ) .eq. 3 ) then
+                call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%sot_J, sx )
+            else
+                call displayGUIMessage( 'MagTense: sot_J must be one vector or ntot x 3' )
+                call abortMagTense( 'loadMicroMagProblem: wrong size of sot_J' )
+            endif
+        endif
+        sx = 1
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(113) )
+        if ( dmiProblemPtr .ne. 0 ) call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%sot_theta, sx )
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(114) )
+        if ( dmiProblemPtr .ne. 0 ) call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%sot_xi, sx )
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(115) )
+        if ( dmiProblemPtr .ne. 0 ) call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%sot_tF, sx )
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(116) )
+        if ( dmiProblemPtr .ne. 0 ) then
+            sx = 3
+            call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%sot_n, sx )
+        endif
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(117) )
+        if ( dmiProblemPtr .ne. 0 ) then
+            if ( mxGetN( dmiProblemPtr ) .eq. 2 .and. mxGetM( dmiProblemPtr ) .ge. 1 ) then
+                sx = mxGetM( dmiProblemPtr ) * 2
+                allocate( problem%sot_profile(sx/2,2) )
+                call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%sot_profile, sx )
+            else
+                call displayGUIMessage( 'MagTense: sot_profile must be nt x 2 (time, factor)' )
+                call abortMagTense( 'loadMicroMagProblem: wrong size of sot_profile' )
+            endif
+        endif
+        !sot_sigma, the optional polarisation, is one vector for all tiles or ntot x 3
+        if ( allocated(problem%sot_sigma) ) deallocate( problem%sot_sigma )
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(129) )
+        if ( dmiProblemPtr .ne. 0 ) then
+            sx = mxGetM( dmiProblemPtr ) * mxGetN( dmiProblemPtr )
+            allocate( problem%sot_sigma(ntot,3) )
+            if ( sx .eq. 3 ) then
+                call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), sot_vec, sx )
+                problem%sot_sigma(:,1) = sot_vec(1)
+                problem%sot_sigma(:,2) = sot_vec(2)
+                problem%sot_sigma(:,3) = sot_vec(3)
+            elseif ( sx .eq. 3*ntot .and. mxGetN( dmiProblemPtr ) .eq. 3 ) then
+                call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%sot_sigma, sx )
+            else
+                call displayGUIMessage( 'MagTense: sot_sigma must be one vector or ntot x 3' )
+                call abortMagTense( 'loadMicroMagProblem: wrong size of sot_sigma' )
+            endif
+        endif
+
+        !----------------- Spin-transfer torque (Zhang-Li), optional as well -----------------
+        !stt_J is one vector for all tiles or ntot x 3; stt_profile is nt x 2 (time, factor)
+        if ( allocated(problem%stt_J) ) deallocate( problem%stt_J )
+        if ( allocated(problem%stt_profile) ) deallocate( problem%stt_profile )
+        problem%stt_P = 0.0_DP
+        problem%stt_beta = 0.0_DP
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(118) )
+        if ( dmiProblemPtr .ne. 0 ) then
+            sx = mxGetM( dmiProblemPtr ) * mxGetN( dmiProblemPtr )
+            allocate( problem%stt_J(ntot,3) )
+            if ( sx .eq. 3 ) then
+                call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), sot_vec, sx )
+                problem%stt_J(:,1) = sot_vec(1)
+                problem%stt_J(:,2) = sot_vec(2)
+                problem%stt_J(:,3) = sot_vec(3)
+            elseif ( sx .eq. 3*ntot .and. mxGetN( dmiProblemPtr ) .eq. 3 ) then
+                call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%stt_J, sx )
+            else
+                call displayGUIMessage( 'MagTense: stt_J must be one vector or ntot x 3' )
+                call abortMagTense( 'loadMicroMagProblem: wrong size of stt_J' )
+            endif
+        endif
+        sx = 1
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(119) )
+        if ( dmiProblemPtr .ne. 0 ) call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%stt_P, sx )
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(120) )
+        if ( dmiProblemPtr .ne. 0 ) call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%stt_beta, sx )
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(121) )
+        if ( dmiProblemPtr .ne. 0 ) then
+            if ( mxGetN( dmiProblemPtr ) .eq. 2 .and. mxGetM( dmiProblemPtr ) .ge. 1 ) then
+                sx = mxGetM( dmiProblemPtr ) * 2
+                allocate( problem%stt_profile(sx/2,2) )
+                call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%stt_profile, sx )
+            else
+                call displayGUIMessage( 'MagTense: stt_profile must be nt x 2 (time, factor)' )
+                call abortMagTense( 'loadMicroMagProblem: wrong size of stt_profile' )
+            endif
+        endif
+
+        !----------------- Slonczewski spin-transfer torque, optional as well ------------------
+        !slonc_J is one value for all tiles or ntot; slonc_fixed one vector or ntot x 3;
+        !slonc_prof is nt x 2 (time, factor)
+        if ( allocated(problem%slonc_J) ) deallocate( problem%slonc_J )
+        if ( allocated(problem%slonc_fixed) ) deallocate( problem%slonc_fixed )
+        if ( allocated(problem%slonc_prof) ) deallocate( problem%slonc_prof )
+        problem%slonc_P = 0.0_DP
+        problem%slonc_lambda = 1.0_DP
+        problem%slonc_epsp = 0.0_DP
+        problem%slonc_d = 0.0_DP
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(122) )
+        if ( dmiProblemPtr .ne. 0 ) then
+            sx = mxGetM( dmiProblemPtr ) * mxGetN( dmiProblemPtr )
+            allocate( problem%slonc_J(ntot) )
+            if ( sx .eq. 1 ) then
+                call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), sot_vec, sx )
+                problem%slonc_J = sot_vec(1)
+            elseif ( sx .eq. ntot ) then
+                call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%slonc_J, sx )
+            else
+                call displayGUIMessage( 'MagTense: slonc_J must be one value or one per tile' )
+                call abortMagTense( 'loadMicroMagProblem: wrong size of slonc_J' )
+            endif
+        endif
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(123) )
+        if ( dmiProblemPtr .ne. 0 ) then
+            sx = mxGetM( dmiProblemPtr ) * mxGetN( dmiProblemPtr )
+            allocate( problem%slonc_fixed(ntot,3) )
+            if ( sx .eq. 3 ) then
+                call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), sot_vec, sx )
+                problem%slonc_fixed(:,1) = sot_vec(1)
+                problem%slonc_fixed(:,2) = sot_vec(2)
+                problem%slonc_fixed(:,3) = sot_vec(3)
+            elseif ( sx .eq. 3*ntot .and. mxGetN( dmiProblemPtr ) .eq. 3 ) then
+                call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%slonc_fixed, sx )
+            else
+                call displayGUIMessage( 'MagTense: slonc_fixed must be one vector or ntot x 3' )
+                call abortMagTense( 'loadMicroMagProblem: wrong size of slonc_fixed' )
+            endif
+        endif
+        sx = 1
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(124) )
+        if ( dmiProblemPtr .ne. 0 ) call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%slonc_P, sx )
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(125) )
+        if ( dmiProblemPtr .ne. 0 ) call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%slonc_lambda, sx )
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(126) )
+        if ( dmiProblemPtr .ne. 0 ) call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%slonc_epsp, sx )
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(127) )
+        if ( dmiProblemPtr .ne. 0 ) call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%slonc_d, sx )
+        dmiProblemPtr = mxGetField( prhs, i, problemFields(128) )
+        if ( dmiProblemPtr .ne. 0 ) then
+            if ( mxGetN( dmiProblemPtr ) .eq. 2 .and. mxGetM( dmiProblemPtr ) .ge. 1 ) then
+                sx = mxGetM( dmiProblemPtr ) * 2
+                allocate( problem%slonc_prof(sx/2,2) )
+                call mxCopyPtrToReal8(mxGetPr(dmiProblemPtr), problem%slonc_prof, sx )
+            else
+                call displayGUIMessage( 'MagTense: slonc_prof must be nt x 2 (time, factor)' )
+                call abortMagTense( 'loadMicroMagProblem: wrong size of slonc_prof' )
             endif
         endif
         !-----------------------------------------------------------------------------------
@@ -691,7 +888,7 @@
     !>-----------------------------------------
     subroutine getProblemFieldnames( fieldnames, nfields)
         integer,intent(out) :: nfields        
-        integer,parameter :: nf=108
+        integer,parameter :: nf=129
         character(len=12),dimension(:),intent(out),allocatable :: fieldnames
             
         nfields = nf
@@ -794,6 +991,34 @@
         fieldnames(91) = 'n_phase'
         fieldnames(92) = 'phase_id'
         fieldnames(93) = 'A_int'
+
+        !DMI, optional as well: interfacial constant [J/m^2], interface normal, bulk constant [J/m^2];
+        !the constants are one value or one value per tile
+        fieldnames(109) = 'dmi_D'
+        fieldnames(110) = 'dmi_n'
+        fieldnames(111) = 'dmi_D_bulk'
+
+        !Spin-orbit torque, optional as well
+        fieldnames(112) = 'sot_J'
+        fieldnames(113) = 'sot_theta'
+        fieldnames(114) = 'sot_xi'
+        fieldnames(115) = 'sot_tF'
+        fieldnames(116) = 'sot_n'
+        fieldnames(117) = 'sot_profile'
+        fieldnames(118) = 'stt_J'
+        fieldnames(119) = 'stt_P'
+        fieldnames(120) = 'stt_beta'
+        fieldnames(121) = 'stt_profile'
+
+        !Slonczewski spin-transfer torque, optional as well (names of at most 12 characters)
+        fieldnames(122) = 'slonc_J'
+        fieldnames(123) = 'slonc_fixed'
+        fieldnames(124) = 'slonc_P'
+        fieldnames(125) = 'slonc_lambda'
+        fieldnames(126) = 'slonc_epsp'
+        fieldnames(127) = 'slonc_d'
+        fieldnames(128) = 'slonc_prof'
+        fieldnames(129) = 'sot_sigma'
 
         !Energy minimizer settings, optional as well
         fieldnames(94) = 'min_tol'
