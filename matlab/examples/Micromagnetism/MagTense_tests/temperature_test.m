@@ -35,7 +35,7 @@ addpath('../../../util');
 
 % Constants of nature
 mu0 = 4*pi*1e-7;            % Vacuum permeability [N/A^2]
-gamma = 2.21e5;             % Gyromagnetic ratio [rad*m/(A*s)]
+gamma0 = 2.21e5;            % Gyromagnetic ratio [rad*m/(A*s)]
 kB = 1.380649e-23;          % Boltzmann's constant [J/K] (CODATA 2018, exact by definition)
 
 % Material properties
@@ -46,7 +46,9 @@ Ms = 1.0/mu0;               % Saturation magnetisation, 1 T [A/m]
 % a zero exchange constant leaves the effective field identically zero and the ODE solver then
 % aborts with a hard failure.
 Aex = 1e-24;                % Exchange constant [J/m]
-eta = alpha/(1 + alpha^2) * gamma;  % Damping constant [m/(A*s)]
+% Landau-Lifshitz constants of the LLG equation with gamma0 and alpha [m/(A*s)]
+gamma = gamma0/(1 + alpha^2);      % Precession constant
+eta = alpha/(1 + alpha^2) * gamma0; % Damping constant
 Hext = options.Hext;
 
 % Geometry
@@ -57,7 +59,7 @@ V = a^3;
 
 % For the analytical formula
 nOrder = 20;                % Highest order of Legendre polynomial included
-D_LLG = alpha * gamma * kB * T / (mu0 * (1+alpha^2) * Ms * V);   % Diffusion constant [1/s]
+D_LLG = alpha * gamma0 * kB * T / (mu0 * (1+alpha^2) * Ms * V);   % Diffusion constant [1/s]
 
 % Timestepping
 t_end = 1.5/D_LLG;          % Total time interval simulated [s]
@@ -72,9 +74,10 @@ Ndata = 8;                  % Number of times at which to compare simulation and
 % sphere; the third only applies at Hext > 0, where the equilibrium is the Langevin distribution.
 D_tol = [0.7, 1.4];         % Allowed range of D_simulated / D_LLG
 TV_tol = 0.15;              % Allowed total variation distance between the distributions
-% MagTense diffuses about 18 % faster than D_LLG, i.e. as if the temperature were 1.18*T, and the
-% mean magnetisation in a field is low by the corresponding amount. The tolerance leaves room for
-% that known offset plus the sampling noise.
+% MagTense diffuses about 16 % faster than D_LLG, i.e. as if the temperature were 1.16*T, and the
+% mean magnetisation in a field is low by a similar amount (1.18*T at Hext = 1e4 A/m). The thermal
+% prefactor used before December 2026 added about 2 % to both; the rest of the offset has another
+% cause. The tolerance leaves room for it plus the sampling noise.
 Langevin_tol = 0.10;        % Allowed deviation of <mz> from the Langevin value
 
 %% Setup the problem

@@ -22,7 +22,7 @@
     <link rel="author" title="About these documents" href="about.html" />
     <link rel="index" title="Index" href="genindex.html" />
     <link rel="search" title="Search" href="search.html" />
-    <link rel="next" title="Demagnetization field" href="micromag_demag.html" />
+    <link rel="next" title="Dzyaloshinskii-Moriya interaction" href="micromag_dmi.html" />
     <link rel="prev" title="Material parameters" href="micromag_material.html" /> 
 </head>
 
@@ -62,10 +62,13 @@
 <li class="toctree-l3"><a class="reference internal" href="#returning-the-exchange-matrix">Returning the exchange matrix</a></li>
 </ul>
 </li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_dmi.html">Dzyaloshinskii-Moriya interaction</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_demag.html">Demagnetization field</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_solvers.html">Solvers and time integration</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_pbc.html">Periodic boundaries and macrogeometry</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_thermal.html">Thermal fluctuations</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_sot.html">Spin-orbit torque</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_stt.html">Spin-transfer torque</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_output.html">Micromagnetic output</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_parameters.html">Micromagnetic parameter reference</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_examples.html">Micromagnetic examples and validation</a></li>
@@ -123,9 +126,9 @@ the uniform grid, see <a class="reference internal" href="micromag_pbc.html#peri
 <section id="exchange-on-unstructured-meshes">
 <h2>Exchange on unstructured meshes<a class="headerlink" href="#exchange-on-unstructured-meshes" title="Link to this heading"></a></h2>
 <p>For the <code class="docutils literal notranslate"><span class="pre">unstructuredPrisms</span></code> and <code class="docutils literal notranslate"><span class="pre">tetrahedron</span></code> grids the operator is built
-from the mesh by <code class="docutils literal notranslate"><span class="pre">computeDifferentialOperatorsFromMesh_DirectLap</span></code>, which is
-given the faces, face normals, areas, volumes and interpolation stencils that a
-mesh analysis has worked out beforehand. There is one analysis per grid type:
+from the mesh, from the faces, face normals, areas, volumes and neighbours
+that a mesh analysis has worked out beforehand. There is one analysis per grid
+type:
 <code class="docutils literal notranslate"><span class="pre">UnstructuredMeshAnalysis.f90</span></code> for the prisms works from the cell
 centres and sizes and finds the neighbours geometrically.
 <code class="docutils literal notranslate"><span class="pre">TetrahedralMeshAnalysis.f90</span></code> for the tetrahedra works from the
@@ -133,12 +136,16 @@ connectivity - two tetrahedra are neighbours when they share three nodes, and
 the face they share is the one opposite the node they do not. Both are run by
 MagTense itself, so giving the mesh is all that is needed; see
 <a class="reference internal" href="micromag_grid.html#tetrahedral-grid"><span class="std std-ref">Tetrahedral grid</span></a> for how a tetrahedral mesh is passed in.</p>
-<p>The method used to turn that into the operator is described in</p>
+<p>Four operators can be selected with <code class="docutils literal notranslate"><span class="pre">exch_meth</span></code>, see the table below. The
+default is <code class="docutils literal notranslate"><span class="pre">Sushi</span></code>. The two face-based ones, <code class="docutils literal notranslate"><span class="pre">DirectLaplacianNeumann</span></code> and
+<code class="docutils literal notranslate"><span class="pre">GGNeumann</span></code>, are built by <code class="docutils literal notranslate"><span class="pre">computeDifferentialOperatorsFromMesh_DirectLap</span></code>
+with the method described in</p>
 <p><a class="reference external" href="https://www.sciencedirect.com/science/article/pii/S0304885322000671">Poulsen, E. B., Insinga, A. R. and Bjørk, R.: Direct exchange calculation for
 unstructured micromagnetic meshes, Journal of Magnetism and Magnetic Materials,
 551, 169093, 2022</a></p>
 <p>and in the <code class="docutils literal notranslate"><span class="pre">DifferentialOperatorMeshes</span></code> note in the <code class="docutils literal notranslate"><span class="pre">documentation</span></code> folder
-of the repository. Three parameters control it.</p>
+of the repository. The interpolation stencil and the weighting below apply to
+these two only.</p>
 <p><strong>Exchange method</strong> - <code class="docutils literal notranslate"><span class="pre">exch_meth</span></code> (Matlab
 <code class="docutils literal notranslate"><span class="pre">setMicroMagExchMethod</span></code>, Python <code class="docutils literal notranslate"><span class="pre">exch_meth</span></code>):</p>
 <table class="docutils align-default">
@@ -156,7 +163,7 @@ of the repository. Three parameters control it.</p>
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">DirectLaplacianNeumann</span></code></p></td>
 <td><p>1</p></td>
-<td><p>Default. The face interpolation produces the <em>gradient</em> on each face and
+<td><p>The face interpolation produces the <em>gradient</em> on each face and
 the second step assembles <span class="math notranslate nohighlight">\(\nabla\cdot(A\nabla\phi)\)</span> directly,
 taking the local exchange stiffness into account.</p></td>
 </tr>
@@ -164,6 +171,22 @@ taking the local exchange stiffness into account.</p></td>
 <td><p>2</p></td>
 <td><p>Green-Gauss. The face interpolation produces <span class="math notranslate nohighlight">\(\phi\)</span> on each face
 and the operator is formed as the product of two first-order operators.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">CellHessian</span></code></p></td>
+<td><p>3</p></td>
+<td><p>A quadratic is fitted around every cell centre over its neighbours and
+the trace of the fitted Hessian is taken. Python: <code class="docutils literal notranslate"><span class="pre">'cellhessian'</span></code>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">Sushi</span></code></p></td>
+<td><p>4</p></td>
+<td><p>Default. Symmetric, energy-based operator: the exchange field is
+exactly minus the gradient of a discrete exchange energy on any mesh.
+On a uniform arrangement of prisms it is identical to the 7-point
+Laplacian. This is the operator the
+<a class="reference internal" href="micromag_dmi.html#dzyaloshinskii-moriya-interaction"><span class="std std-ref">Dzyaloshinskii-Moriya interaction</span></a> needs on an unstructured grid.
+Every cell carries the exchange energy of its own <span class="math notranslate nohighlight">\(A_0\)</span>; an
+interface exchange <code class="docutils literal notranslate"><span class="pre">A_int</span></code> is supported, see
+<a class="reference internal" href="#exchange-across-a-material-interface"><span class="std std-ref">Exchange across a material interface</span></a>. Python: <code class="docutils literal notranslate"><span class="pre">'sushi'</span></code>.</p></td>
 </tr>
 </tbody>
 </table>
@@ -248,6 +271,12 @@ negative entry means <em>use the harmonic mean</em> for that pair.</p></td>
 </tr>
 </tbody>
 </table>
+<p>All exchange operators use the value the same way: it is the stiffness of the
+bond between two cells of different materials, i.e. on a grid of boxes the
+exchange across their shared face is
+<span class="math notranslate nohighlight">\(A_\mathrm{int} |s| (\mathbf{m}_L - \mathbf{m}_K)^2 / h\)</span>, with
+<span class="math notranslate nohighlight">\(h\)</span> the distance of the two cell centres. Like the harmonic mean it
+replaces, it is a property of the discretization, as in finite-difference codes.</p>
 <p>Keying the value on the pair of materials keeps it well defined for any number
 of materials. Every internal face lies between exactly two cells, so even where
 three or more materials meet, each individual face is still an unambiguous
@@ -277,8 +306,35 @@ the size of <code class="docutils literal notranslate"><span class="pre">phase_i
 <p>Setting <code class="docutils literal notranslate"><span class="pre">A_int</span></code> to the harmonic mean of the two materials reproduces the
 default operator exactly, to the last bit, on both grid types. That makes it
 easy to confirm a model has been set up as intended before changing the
-interface value.</p>
+interface value. With <code class="docutils literal notranslate"><span class="pre">Sushi</span></code> this holds on grids of equal boxes, where
+the two cell centres are equally far from the face; otherwise see below.</p>
 </div>
+<p><strong>With the Sushi operator.</strong> Its energy assigns each face a value, and without
+a table the value at a face between materials of different <span class="math notranslate nohighlight">\(A\)</span> is the
+one that minimizes the energy of the two cells, which on boxes gives the
+harmonic coupling <span class="math notranslate nohighlight">\(A_h = h / (d_K/A_K + d_L/A_L)\)</span> (<span class="math notranslate nohighlight">\(d\)</span> the
+distances of the cell centres from the face). A shared face value cannot
+couple two cells by less than that, so the operator treats the two cases
+separately:</p>
+<ul class="simple">
+<li><p><span class="math notranslate nohighlight">\(0 &lt; A_\mathrm{int} &lt; A_h\)</span>: each cell sees its own value of the face,
+<span class="math notranslate nohighlight">\(t\,u_0 + (1-t)\,u_\mathrm{free}\)</span> with
+<span class="math notranslate nohighlight">\(t = \sqrt{A_\mathrm{int}/A_h}\)</span>, a blend of the shared value and the
+value of a free surface of that cell. On boxes the coupling is then exactly
+<span class="math notranslate nohighlight">\(A_\mathrm{int}\)</span>.</p></li>
+<li><p><span class="math notranslate nohighlight">\(A_\mathrm{int} = 0\)</span>: the face is a free surface of both cells, and the
+two materials are exactly decoupled.</p></li>
+<li><p><span class="math notranslate nohighlight">\(A_\mathrm{int} &gt; A_h\)</span>: the shared face value plus a bond of
+<span class="math notranslate nohighlight">\(A_\mathrm{int} - A_h\)</span> between the two cells.</p></li>
+</ul>
+<p>Where a table gives <code class="docutils literal notranslate"><span class="pre">A_int</span></code> for a pair of materials, the face interpolations
+inside one material do not use cells of the other, so that the two couple only
+through their interface faces. The operator then stays symmetric with the
+exchange field the exact gradient of an energy, and it is continuous in
+<code class="docutils literal notranslate"><span class="pre">A_int</span></code> from 0 upwards. On a grid of boxes it is the finite-difference
+operator with <code class="docutils literal notranslate"><span class="pre">A_int</span></code> on the interface bonds; on irregular tetrahedra the
+table itself (even at the harmonic mean) changes the interpolations near the
+interface slightly. <code class="docutils literal notranslate"><span class="pre">symmetric_exchange_test</span></code> checks all of this.</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
 <p>A cell with <span class="math notranslate nohighlight">\(A_0 = 0\)</span> is a non-magnetic void. It carries no exchange,
@@ -333,7 +389,7 @@ too small:</p>
           </div>
           <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
         <a href="micromag_material.html" class="btn btn-neutral float-left" title="Material parameters" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
-        <a href="micromag_demag.html" class="btn btn-neutral float-right" title="Demagnetization field" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+        <a href="micromag_dmi.html" class="btn btn-neutral float-right" title="Dzyaloshinskii-Moriya interaction" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
     </div>
 
   <hr/>

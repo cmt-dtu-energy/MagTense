@@ -21,6 +21,14 @@ jittered (0.25 h) and Delaunay tetrahedra; uniform, graded and octree prisms; n 
   energy        exchange-only LL dynamics (scipy RK45, rtol 1e-10) of a non-uniform state:
                 alpha = 0 conserves E to the integrator tolerance, alpha > 0 decreases it at every
                 output step; for contrast, the non-symmetric 'cellhessian' operator drifts.
+  A_int         interface exchange between two phases (the stiffness of the bond between two cells
+                of different phases): on uniform prisms the matrix is the finite-difference one with
+                A_int on the interface bonds, for A_int below (split faces), at and above
+                (extra bond) the harmonic coupling A_h and for A_int = 0 (decoupled); on jittered
+                tetrahedra it stays symmetric with constants in the kernel and no growing mode,
+                A_int = 0 leaves no entry between the phases, the coupling grows with A_int and is
+                proportional to it for small A_int, and the operator is continuous at A_h; on
+                uniform prisms A_int = A_h is the operator without a table
 
 ``run_test()`` returns a list of checks {'check', 'value', 'limit', 'passed'} like the other tests.
 """
@@ -61,6 +69,56 @@ def exchange_matrix(grid, method="sushi", pbc=(0, 0, 0), cuda=False):
     nv = int(r[7])
     M = sp.csr_matrix((r[10][:nv], (r[8][:nv] - 1, r[9][:nv] - 1)), shape=(N, N))
     return M, cen, vol
+
+
+def exchange_matrix_phases(grid, A0, phase, aint, cuda=False):
+    """Sushi matrix of a grid with A0 per cell and two phases; aint None: no interface exchange."""
+    if grid[0] == "tet":
+        nodes, ele = grid[1], grid[2]
+        cen = nodes[ele].mean(axis=1)
+        v = nodes[ele]
+        vol = np.abs(np.einsum("ij,ij->i", v[:, 1] - v[:, 0], np.cross(v[:, 2] - v[:, 0], v[:, 3] - v[:, 0]))) / 6
+        ext = nodes.max(axis=0) - nodes.min(axis=0)
+        kw = dict(grid_type="tetrahedron", grid_nod=nodes, grid_ele=(ele + 1).T, grid_pts=cen)
+    else:
+        cen, abc = grid[1], grid[2]
+        vol = np.prod(abc, axis=1)
+        ext = (cen + abc / 2).max(axis=0) - (cen - abc / 2).min(axis=0)
+        kw = dict(grid_type="unstructuredPrisms", grid_pts=cen, grid_abc=abc)
+    if aint is not None:
+        kw.update(phase_id=phase, A_int=np.array([[-1.0, aint], [aint, -1.0]]))
+    N = len(cen)
+    p = MicromagProblem(res=(N, 1, 1), grid_L=list(ext), m0=1 / np.sqrt(3), Ms=MS, A0=np.reshape(A0, (-1, 1)),
+                        K0=0.0, alpha=4000.0, gamma=0.0, solver="dynamic", cuda=cuda, usedemag=False,
+                        exch_presize=400, exch_meth="sushi", **kw)
+    p.window_enabled = 0
+    r = p.run_simulation(t_end=1e-13, nt=2, fct_h_ext=lambda t: np.zeros((len(t), 3)), nt_h_ext=2)
+    nv = int(r[7])
+    return sp.csr_matrix((r[10][:nv], (r[8][:nv] - 1, r[9][:nv] - 1)), shape=(N, N)), vol
+
+
+def fd_two_phases(cen, abc, A0, phase, aint):
+    """Finite-difference exchange matrix of a uniform prism grid: bond stiffness A_int between the
+    phases, the harmonic mean elsewhere, normalised by max(A0) as the solver's matrix."""
+    h = abc[0, 0]
+    N = len(cen)
+    idx = {tuple(np.round(c / h * 2).astype(int)): i for i, c in enumerate(cen)}
+    rows, cols, vals = [], [], []
+    for i, c in enumerate(cen):
+        key = np.round(c / h * 2).astype(int)
+        for ax in range(3):
+            for s in (-2, 2):
+                k = key.copy()
+                k[ax] += s
+                j = idx.get(tuple(k))
+                if j is None:
+                    continue
+                Ab = aint if phase[i] != phase[j] else 2 * A0[i] * A0[j] / (A0[i] + A0[j])
+                rows.append(i)
+                cols.append(j)
+                vals.append(Ab / A0.max() / h ** 2)
+    Off = sp.csr_matrix((vals, (rows, cols)), shape=(N, N))
+    return (Off - sp.diags(np.asarray(Off.sum(axis=1)).ravel())).tocsr()
 
 
 def asym(M, vol):
@@ -180,6 +238,55 @@ def run_test(cuda: bool = False) -> list[dict]:
         checks.append(check(f"{name}, alpha=0: exchange energy conserved", np.abs(e0 - 1).max(), 1e-6))
         checks.append(check(f"{name}, alpha=0.5: largest energy increase per step", np.diff(e1).max(), 1e-12))
         checks.append(check(f"{name}, alpha=0.5: energy decays", e1[-1], 0.5))
+
+    print("Interface exchange A_int between two phases")
+    g = ("box", *prisms(6, "uniform"))
+    phase = np.where(g[1][:, 0] < 0, 1, 2)
+    for A2 in (A, 0.4 * A):
+        A0 = np.where(phase == 1, A, A2)
+        Ah = 2 * A * A2 / (A + A2)
+        for f in (0.0, 0.3, 1.6):
+            M, _ = exchange_matrix_phases(g, A0, phase, f * Ah, cuda=cuda)
+            fd = fd_two_phases(g[1], g[2], A0, phase, f * Ah)
+            checks.append(check(f"A_int, uniform prisms, A2/A1 = {A2 / A:g}, A_int = {f:g} A_h: max |M - FD| / max |FD|",
+                                abs(M - fd).max() / abs(fd).max(), 1e-12))
+        M1, _ = exchange_matrix_phases(g, A0, phase, Ah, cuda=cuda)
+        M0, _ = exchange_matrix_phases(g, A0, phase, None, cuda=cuda)
+        checks.append(check(f"A_int, uniform prisms, A2/A1 = {A2 / A:g}, A_int = A_h: |L - L(no table)| / max |L|",
+                            abs(M1 - M0).max() / abs(M0).max(), 1e-12))
+    g = meshes["jittered tetrahedra"](6)
+    cen = g[1][g[2]].mean(axis=1)
+    phase = np.where(cen[:, 0] + 0.3 * cen[:, 1] < 0, 1, 2)
+    cross = phase[:, None] != phase[None, :]
+    A0 = np.where(phase == 1, A, 0.4 * A)
+    Ah = 2 * A * (0.4 * A) / (A + 0.4 * A)
+    coupling = []
+    for f in (0.0, 0.3, 1.6):
+        M, vol = exchange_matrix_phases(g, A0, phase, f * Ah, cuda=cuda)
+        tag = f"A_int, jittered tetrahedra, A2/A1 = 0.4, A_int = {f:g} A_h"
+        checks.append(check(f"{tag}: symmetric (V L)", asym(M, vol), 1e-13))
+        checks.append(check(f"{tag}: constant field annihilated",
+                            float(np.abs(M @ np.ones(len(vol))).max() / np.abs(M.diagonal()).max()), 1e-12))
+        checks.append(check(f"{tag}: no growing mode", max_eig(M, vol), 1e-10))
+        Md = M.toarray()
+        coupling.append(np.abs(Md[cross]).sum())
+        if f == 0.0:
+            checks.append(check(f"{tag}: largest entry between the phases / max |L|",
+                                np.abs(Md[cross]).max() / np.abs(Md).max(), 1e-15))
+    checks.append(check("A_int, jittered tetrahedra: coupling between the phases grows with A_int (0 = yes)",
+                        0.0 if coupling[0] < coupling[1] < coupling[2] else 1.0, 0.5))
+    # equal A on both sides, so that the threshold A_h = A does not depend on the face geometry:
+    # continuous through A_h (split faces below, a bond above), and proportional to A_int near 0
+    A0 = np.full(len(cen), A)
+    M1, _ = exchange_matrix_phases(g, A0, phase, A, cuda=cuda)
+    for f in (1 - 1e-6, 1 + 1e-6):
+        M2, _ = exchange_matrix_phases(g, A0, phase, f * A, cuda=cuda)
+        checks.append(check(f"A_int, jittered tetrahedra, A_int = {f:.6f} A_h: |L - L(A_h)| / max |L|",
+                            abs(M2 - M1).max() / abs(M1).max(), 1e-5))
+    M2, _ = exchange_matrix_phases(g, A0, phase, 1e-6 * A, cuda=cuda)
+    Md = M2.toarray()
+    checks.append(check("A_int, jittered tetrahedra, A_int = 1e-6 A_h: largest entry between the phases / max |L|",
+                        np.abs(Md[cross]).max() / np.abs(Md).max(), 1e-5))
     return checks
 
 

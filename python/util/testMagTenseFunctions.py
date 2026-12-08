@@ -27,6 +27,14 @@ Micromagnetism     : macrogeometry periodic boundary conditions, periodic exchan
                      cube, standard problem 4, standard problem 6 by time integration
                      and with the energy minimizer, and standard problem 3 by time
                      integration and with the energy minimizer.
+DMI                : dmi_test, and the example DMI_standard_problem (the four problems of
+                     Cortes-Ortuno et al. 2018).
+Spin torques       : sot_test, stt_test (Zhang-Li) and slonczewski_test, and the examples
+                     Domain_wall_current, Slonczewski_nanopillar and Skyrmion_current, which
+                     compare with mumax3.
+The examples are run with their figures off. The results of other codes that they compare
+with are read from documentation/examples_mumag_validation; nothing here runs another code.
+All of these are in both suites with the same checks and limits.
 
 How a test reports its result
 -----------------------------
@@ -76,6 +84,10 @@ TESTS_DIR = EXAMPLE_ROOT / "MagTense_tests"
 STD3_DIR = EXAMPLE_ROOT / "mumag_micromag_Std_problem_3"
 STD4_DIR = EXAMPLE_ROOT / "mumag_micromag_Std_problem_4"
 STD6_DIR = EXAMPLE_ROOT / "mumag_micromag_Std_problem_6"
+DMI_SP_DIR = EXAMPLE_ROOT / "DMI_standard_problem"
+WALL_DIR = EXAMPLE_ROOT / "Domain_wall_current"
+PILLAR_DIR = EXAMPLE_ROOT / "Slonczewski_nanopillar"
+SKYRMION_DIR = EXAMPLE_ROOT / "Skyrmion_current"
 
 
 @contextmanager
@@ -185,6 +197,60 @@ def _symmetric_exchange_test() -> list[dict]:
     with example_dir(TESTS_DIR):
         import symmetric_exchange_test as mod
         return mod.run_test(cuda=USE_CUDA)
+
+
+def _degenerate_mesh_test() -> list[dict]:
+    with example_dir(TESTS_DIR):
+        import degenerate_mesh_test as mod
+        return mod.run_test(cuda=USE_CUDA)
+
+
+def _dmi_test() -> list[dict]:
+    with example_dir(TESTS_DIR):
+        import dmi_test as mod
+        return mod.run_test(cuda=USE_CUDA)
+
+
+def _dmi_standard_problem() -> list[dict]:
+    with example_dir(DMI_SP_DIR):
+        import dmi_standard_problem as mod
+        return mod.run_example(cuda=USE_CUDA, plotting=False)
+
+
+def _sot_test() -> list[dict]:
+    with example_dir(TESTS_DIR):
+        import sot_test as mod
+        return mod.run_test(cuda=USE_CUDA)
+
+
+def _stt_test() -> list[dict]:
+    with example_dir(TESTS_DIR):
+        import stt_test as mod
+        return mod.run_test(cuda=USE_CUDA)
+
+
+def _domain_wall_current() -> list[dict]:
+    with example_dir(WALL_DIR):
+        import domain_wall_current as mod
+        return mod.run_example(cuda=USE_CUDA, plotting=False)
+
+
+def _slonczewski_test() -> list[dict]:
+    with example_dir(TESTS_DIR):
+        import slonczewski_test as mod
+        return mod.run_test(cuda=USE_CUDA)
+
+
+def _slonczewski_nanopillar() -> list[dict]:
+    with example_dir(PILLAR_DIR):
+        import slonczewski_nanopillar as mod
+        return mod.run_example(cuda=USE_CUDA, plotting=False)
+
+
+def _skyrmion_current() -> list[dict]:
+    with example_dir(SKYRMION_DIR):
+        import skyrmion_current as mod
+        return mod.run_example(cuda=USE_CUDA, plotting=False)
 
 
 def _shape_correction_test() -> list[dict]:
@@ -419,6 +485,42 @@ TESTS = {
     'symmetric_exchange_test': (
         _symmetric_exchange_test, False,
         'Symmetric (SUSHI-g) exchange: symmetry, energy conservation/decay, FD on regular grids, convergence',
+    ),
+    'degenerate_mesh_test': (
+        _degenerate_mesh_test, False,
+        'Exchange operators on degenerate tetrahedral and prism meshes: a clear stop, not a crash',
+    ),
+    'dmi_test': (
+        _dmi_test, False,
+        'DMI, interfacial and bulk: energy, field, symmetry, edge tilt, D per cell, uniform grid',
+    ),
+    'dmi_standard_problem': (
+        _dmi_standard_problem, False,
+        'Example: DMI standard problems (New J. Phys. 20, 113015): wire, disk skyrmion, FeGe cylinder, spin waves',
+    ),
+    'sot_test': (
+        _sot_test, False,
+        'Spin-orbit torque on macrospins: static tilt, field-like term, decay and precession, J per cell',
+    ),
+    'stt_test': (
+        _stt_test, False,
+        'Zhang-Li spin-transfer torque on a spin helix: closed solution, direction, J per cell, profile',
+    ),
+    'domain_wall_current': (
+        _domain_wall_current, False,
+        'Example: domain walls driven by spin-orbit and Zhang-Li torque: velocity against mumax3 and the 1D model',
+    ),
+    'slonczewski_test': (
+        _slonczewski_test, False,
+        'Slonczewski spin-transfer torque on macrospins: closed forms, mumax3, threshold, time profile',
+    ),
+    'slonczewski_nanopillar': (
+        _slonczewski_nanopillar, False,
+        'Example: nanopillar under the Slonczewski torque, precession and reversal against mumax3',
+    ),
+    'skyrmion_current': (
+        _skyrmion_current, False,
+        'Example: skyrmion under Zhang-Li and spin-orbit torque, velocity against mumax3, Hall angle against Thiele',
     ),
     'shape_correction_test': (
         _shape_correction_test, False,

@@ -62,12 +62,18 @@
     real(DP) :: gb_abort_dM = 0.0_DP
     real(DP),dimension(3) :: gb_abort_ref = 0.0_DP
     logical :: gb_exch_gpu = .false.                            !>The exchange field is computed on the GPU (see initExchangeGpu)
+    logical :: gb_dmi_gpu = .false.                             !>The DMI field is added on the GPU with the exchange field
     integer,parameter :: par_grain = 16384                      !>Cells per task of the taskloops over the cells (see computeHeff)
     real(DP),dimension(:),allocatable :: gb_exch_diag           !>Diagonal of the exchange operator A_exch, read once for the minimizer's preconditioner
+    !>The Zhang-Li operator A_stt as 1-based CSR (row pointers, columns, values), for the fused
+    !>product in addSTTField
+    integer,dimension(:),allocatable :: gb_stt_ptr, gb_stt_col
+    real(DP),dimension(:),allocatable :: gb_stt_val
 
     private :: gb_solution,gb_problem,crossX,crossY,crossZ,HeffX,HeffY,HeffZ,HeffX2,HeffY2,HeffZ2,gb_cellVol,n_feval_count
     private :: pred_m1,pred_m2,pred_H1,pred_H2,pred_n,pred_tau,pred_u,pred_ratio_max,pred_dm_max
-    private :: gb_metric_w,gb_abort_dM,gb_abort_ref,gb_exch_gpu,par_grain,gb_exch_diag
+    private :: gb_metric_w,gb_abort_dM,gb_abort_ref,gb_exch_gpu,gb_dmi_gpu,par_grain,gb_exch_diag
+    private :: gb_stt_ptr,gb_stt_col,gb_stt_val
 
     contains
     
@@ -89,7 +95,7 @@
     procedure(callback_fct),pointer :: cb_fct            !> Callback function for displaying progress
     real(DP),dimension(:,:,:),allocatable :: M_out       !> Internal buffer for the solution (M) on the form (3*ntot,nt)
     real(DP) :: A0_max
-    real(DP) :: t_step, gamma, kB, alpha0, alphaGilbert  !> Parameters needed for thermal factor
+    real(DP) :: t_step, gamma, kB, alphaLL               !> Parameters needed for thermal factor
     real(DP),dimension(:),allocatable :: volCells        !> Cell volumes
     real(DP),dimension(:,:),allocatable :: Hext_tmp      !> Buffer used when growing problem%Hext for the adaptive solver
     integer :: n_unique_t, i_t, j_t                      !> Counters for the thermal-field redraw interval
@@ -129,7 +135,13 @@
     else
         gb_problem%Jfact = gb_problem%A0 / ( mu0 * gb_problem%Ms )
     endif
-    
+    !"D" : Dzyaloshinskii-Moriya term, mu0 Ms H = A_dmi m (see addDMIField)
+    gb_problem%Dfact = 1.0_DP / ( mu0 * gb_problem%Ms )
+    !Spin-orbit torque: H_D sigma per cell (see addSOTField)
+    call setupSOT( gb_problem )
+    !Slonczewski torque: b_J and the unit fixed-layer direction per cell (see addSloncField)
+    call setupSlonc( gb_problem )
+
     !"M" : demagnetization term
     gb_problem%Mfact = gb_problem%Ms
     !"K" : anisotropy term
@@ -349,8 +361,15 @@
             if ( .not. is_dup_t ) n_unique_t = n_unique_t + 1
         end do
         t_step = ( gb_problem%t(nt) - gb_problem%t(1) ) / max( n_unique_t-1, 1 )    ! Timestep [s] (assumed constant)
-        gamma = gb_problem%gamma          ! Gyromagnetic factor [m/(A*s)]
-        alpha0 = gb_problem%alpha0        ! Damping constant [m/(A*s)]
+        gamma = gb_problem%gamma          ! Precession constant of the LL equation [m/(A*s)]
+        ! Damping constant of the LL equation [m/(A*s)]. The prefactor is fixed for the whole solve,
+        ! so a tabulated damping (alpha0 = 0) is taken at the first time
+        alphaLL = alpha( gb_problem%t(1), gb_problem )
+        if ( gb_problem%alpha0 .eq. 0 ) then
+            if ( any( gb_problem%alpha(:,2) .ne. gb_problem%alpha(1,2) ) ) then
+                call displayGUIMessage( 'Thermal field uses the damping at the first time' )
+            endif
+        endif
         kB = 1.380649 * 1e-23             ! The Boltzmann constant [J/K] (CODATA 2018, exact by definition)
 
         ! Get cell volumes
@@ -360,12 +379,22 @@
         else
             volCells = gb_problem%grid%dx * gb_problem%grid%dy * gb_problem%grid%dz
         end if
-        ! Combined computation
-        ! alpha0 = gamma*alphaGilbert/(1+alphaGilbert**2), so alphaGilbert solves
-        ! alphaGilbert**2 - (gamma/alpha0)*alphaGilbert + 1 = 0. The two roots are reciprocal;
-        ! the minus sign picks the root with alphaGilbert <= 1, which is the physical damping.
-        alphaGilbert = gamma/(2*alpha0) - 0.5_DP * sqrt((gamma/alpha0)**2 - 4)   ! Dimensionless Gilbert damping (second order polynomial equation)
-        gb_problem%Tfact = sqrt(2*kB * gb_problem%temperature * alphaGilbert / (mu0 * gamma * volCells * gb_problem%Ms * t_step))
+        ! Fluctuation-dissipation for the Landau-Lifshitz form that is integrated,
+        !   dm/dt = -gamma m x (H + Ht) - alpha m x ( m x (H + Ht) ).
+        ! A white field Ht of variance sigma**2 per component diffuses m at the rate
+        ! ( gamma**2 + alpha**2 ) sigma**2 dt / 2, while the damping relaxes it with mobility alpha,
+        ! so the Boltzmann distribution at T requires
+        !   sigma**2 = 2 kB T alpha / ( mu0 ( gamma**2 + alpha**2 ) Ms V dt ).
+        ! With the Gilbert parameters, gamma = gamma0/(1+aG**2) and alpha = aG gamma0/(1+aG**2),
+        ! alpha / ( gamma**2 + alpha**2 ) = aG / gamma0, which is Brown's result. Unlike a Gilbert
+        ! damping recovered from alpha and gamma, it holds for any alpha/gamma, including gamma = 0.
+        if ( gamma**2 + alphaLL**2 .gt. 0.0_DP ) then
+            gb_problem%Tfact = sqrt( 2*kB * gb_problem%temperature * alphaLL &
+                                     / ( mu0 * ( gamma**2 + alphaLL**2 ) * volCells * gb_problem%Ms * t_step ) )
+        else
+            ! Neither precession nor damping: the field cannot act on m
+            gb_problem%Tfact = 0
+        endif
         deallocate( volCells )
         !print *, "Finished calculating thermal prefactor"
         !print *, 'Tfact', gb_problem%Tfact(1)   ! Just for debugging
@@ -383,7 +412,7 @@
     gb_solution%M_out = 0.
     !Energies and relaxation diagnostics, one entry per applied field. min_status = -1 marks a field
     !relaxed by the Landau-Lifshitz time integration; the minimizer overwrites it.
-    allocate( gb_solution%E_out(nt,nt_Hext,4), gb_solution%n_feval(nt_Hext), gb_solution%min_iter(nt_Hext), &
+    allocate( gb_solution%E_out(nt,nt_Hext,5), gb_solution%n_feval(nt_Hext), gb_solution%min_iter(nt_Hext), &
               gb_solution%min_torque(nt_Hext), gb_solution%min_status(nt_Hext), gb_solution%min_eig(nt_Hext) )
     gb_solution%E_out = 0.
     gb_solution%n_feval = 0
@@ -504,6 +533,7 @@
       if ( gb_exch_gpu ) call cudaExchangeDestroy()
     #endif
     gb_exch_gpu = .false.
+    gb_dmi_gpu = .false.
     !Return the correct state
     sol = gb_solution
     prob = gb_problem    
@@ -1149,6 +1179,8 @@
         !------------ add exchange term -----------------------------
         !$omp task untied default(shared)
         call updateExchangeTerms( gb_problem, gb_solution )
+        !on the GPU the exchange product has added the DMI field already
+        if ( gb_problem%useDMI .and. .not. gb_dmi_gpu ) call addDMIField( gb_problem, gb_solution )
         !$omp end task
         !-------------------------------------------------------------
         !-------------- add external field ---------------------------
@@ -1183,6 +1215,12 @@
         call sumFieldTerms( gb_solution%HhX, gb_solution%HjX, gb_solution%HmX, gb_solution%HkX, gb_solution%HtX, HeffX )
         call sumFieldTerms( gb_solution%HhY, gb_solution%HjY, gb_solution%HmY, gb_solution%HkY, gb_solution%HtY, HeffY )
         call sumFieldTerms( gb_solution%HhZ, gb_solution%HjZ, gb_solution%HmZ, gb_solution%HkZ, gb_solution%HtZ, HeffZ )
+        !the spin-orbit torque depends on m and is not one of the returned field terms
+        if ( gb_problem%useSOT ) call addSOTField( t )
+        !neither is the spin-transfer torque
+        if ( gb_problem%useSTT ) call addSTTField( t )
+        !nor the Slonczewski torque
+        if ( gb_problem%useSlonc ) call addSloncField( t )
         !-------------------------------------------------------------
         call trace%end("computeHeff", itimer=itimer, verbose=1 )
     end subroutine computeHeff
@@ -1239,19 +1277,25 @@
     !>   E(2) external       -    mu0 sum_i Ms_i V_i m_i . H_ext,i
     !>   E(3) demagnetization -1/2 mu0 sum_i Ms_i V_i m_i . H_dem,i
     !>   E(4) anisotropy     the energy density integrated over the cells.
+    !>   E(5) DMI            -1/2 sum_i V_i m_i . (A_dmi m)_i, only with splitDMI; the DMI field is part
+    !>                       of H_exc, so without splitDMI its energy is in E(1) and E(5) is zero. The
+    !>                       sum of the terms is the same either way. The split costs one more sparse
+    !>                       product, which the energy minimizer, needing the sum only, does not pay.
     !> The anisotropy term is evaluated from the polynomial rather than from m . H_ani, because the cubic
     !> and general expansions are not single-degree homogeneous polynomials, for which the half-m.H
     !> shortcut does not hold. For the uniaxial term the constant K0 is included, so that E(4) is
     !> K0 V sin^2(theta) >= 0 as in the standard texts; the general expansion carries no such constant
     !> and is exactly the polynomial documented for K0_arr, plus the cubic K1 and K2 terms.
     !>-----------------------------------------
-    subroutine computeEnergies( problem, solution, E )
+    subroutine computeEnergies( problem, solution, E, splitDMI )
     type(MicroMagProblem),intent(in) :: problem
     type(MicroMagSolution),intent(in) :: solution
-    real(DP),dimension(4),intent(out) :: E
-    integer :: ntot
-    real(DP),dimension(:),allocatable :: mx, my, mz, e_an
+    real(DP),dimension(5),intent(out) :: E
+    logical,intent(in),optional :: splitDMI
+    integer :: ntot, stat
+    real(DP),dimension(:),allocatable :: mx, my, mz, e_an, m3, h3
     real(DP) :: e1, e2, e3
+    type(MATRIX_DESCR) :: descr
     integer, save :: itimer = 0
 
     call trace%begin( "computeEnergies", itimer=itimer, verbose=1 )
@@ -1270,6 +1314,26 @@
     E(1) = -0.5_DP * e1
     E(2) = -e2
     E(3) = -0.5_DP * e3
+
+    !The DMI energy on its own, taken out of the exchange term
+    E(5) = 0.0_DP
+    if ( present(splitDMI) ) then
+        if ( splitDMI .and. problem%useDMI ) then
+            descr%type = SPARSE_MATRIX_TYPE_GENERAL
+            descr%mode = SPARSE_FILL_MODE_FULL
+            descr%diag = SPARSE_DIAG_NON_UNIT
+            allocate( m3(3*ntot), h3(3*ntot) )
+            m3(1:ntot) = solution%Mx
+            m3(ntot+1:2*ntot) = solution%My
+            m3(2*ntot+1:3*ntot) = solution%Mz
+            stat = mkl_sparse_d_mv ( SPARSE_OPERATION_NON_TRANSPOSE, 1.0_DP, problem%A_dmi, descr, m3, 0.0_DP, h3 )
+            E(5) = -0.5_DP * ( sum( gb_cellVol * m3(1:ntot) * h3(1:ntot) ) &
+                             + sum( gb_cellVol * m3(ntot+1:2*ntot) * h3(ntot+1:2*ntot) ) &
+                             + sum( gb_cellVol * m3(2*ntot+1:3*ntot) * h3(2*ntot+1:3*ntot) ) )
+            E(1) = E(1) - E(5)
+            deallocate( m3, h3 )
+        endif
+    endif
 
     if ( any(problem%K0 .ne. 0) ) then
         !Uniaxial: K0 (1 - (u.m)^2) per unit volume
@@ -1310,7 +1374,7 @@
     end subroutine minimizerHeff
 
     subroutine minimizerEnergy( E )
-    real(DP),dimension(4),intent(out) :: E
+    real(DP),dimension(5),intent(out) :: E
     call computeEnergies( gb_problem, gb_solution, E )
     end subroutine minimizerEnergy
 
@@ -1343,6 +1407,43 @@
     pc = sqrt( minval( d ) / d )
     deallocate( d )
     end subroutine minimizerPrecond
+
+    !>-----------------------------------------
+    !> Copies the Zhang-Li operator A_stt into the 1-based CSR arrays gb_stt_ptr, gb_stt_col and
+    !> gb_stt_val, which addSTTField walks row by row. Aborts when the export fails.
+    !>-----------------------------------------
+    subroutine exportSTTcsr( problem )
+    use, intrinsic :: iso_c_binding, only : c_ptr, c_f_pointer
+    type(MicroMagProblem),intent(in) :: problem
+    integer :: stat, indexing, nrows, ncols, base, i, j, k
+    type(c_ptr) :: rs_c, re_c, ci_c, v_c
+    integer,pointer :: rs(:), re(:), ci(:)
+    real(DP),pointer :: v(:)
+
+    if ( allocated(gb_stt_ptr) ) deallocate( gb_stt_ptr )
+    if ( allocated(gb_stt_col) ) deallocate( gb_stt_col )
+    if ( allocated(gb_stt_val) ) deallocate( gb_stt_val )
+    stat = mkl_sparse_d_export_csr( problem%A_stt, indexing, nrows, ncols, rs_c, re_c, ci_c, v_c )
+    if ( stat .ne. SPARSE_STATUS_SUCCESS .or. nrows .ne. size(problem%Ms) ) then
+        call abortMagTense( 'exportSTTcsr: the spin-transfer operator could not be read' )
+    endif
+    base = merge( 1, 0, indexing .eq. SPARSE_INDEX_BASE_ONE )
+    call c_f_pointer( rs_c, rs, [nrows] )
+    call c_f_pointer( re_c, re, [nrows] )
+    call c_f_pointer( ci_c, ci, [maxval(re) - base] )
+    call c_f_pointer( v_c, v, [maxval(re) - base] )
+    allocate( gb_stt_ptr(nrows+1), gb_stt_col(sum(re - rs)), gb_stt_val(sum(re - rs)) )
+    k = 0
+    gb_stt_ptr(1) = 1
+    do i = 1, nrows
+        do j = rs(i) - base + 1, re(i) - base
+            k = k + 1
+            gb_stt_col(k) = ci(j) - base + 1
+            gb_stt_val(k) = v(j)
+        enddo
+        gb_stt_ptr(i+1) = k + 1
+    enddo
+    end subroutine exportSTTcsr
 
     !>-----------------------------------------
     !> The diagonal of the sparse operator A (MKL handle), from its exported CSR, as in cudaExchangeInit.
@@ -1522,7 +1623,7 @@
     type(MicroMagSolution),intent(inout) :: solution
     integer :: i,j,nt,ntot,j_start
     real(DP),dimension(:),allocatable :: m
-    real(DP),dimension(4) :: E4
+    real(DP),dimension(5) :: E4
     integer, save :: itimer = 0
 
     !This routine fills the returned energies E_out and, when asked for, the H_exc/H_ext/H_dem/H_ani
@@ -1552,7 +1653,7 @@
         m(2*ntot+1:3*ntot) = gb_solution%M_out(j,:,i,3)
         call computeHeff( gb_solution%t_out(j), m )
 
-        call computeEnergies( gb_problem, gb_solution, E4 )
+        call computeEnergies( gb_problem, gb_solution, E4, splitDMI=.true. )
         gb_solution%E_out(j,i,:) = E4
 
         if (gb_problem%useReturnHall .eq. useReturnHallTrue) then
@@ -1694,6 +1795,7 @@
         call displayGUIMessage( 'Exchange field on the GPU failed - continuing on the CPU' )
         call cudaExchangeDestroy()
         gb_exch_gpu = .false.
+        gb_dmi_gpu = .false.
     endif
 #endif
 
@@ -1724,6 +1826,349 @@
 
     call trace%end( "updateExchangeTerms", itimer=itimer, verbose=1 )
     end subroutine updateExchangeTerms
+
+    !>-----------------------------------------
+    !> @brief
+    !> Prepares the spin-orbit torque: sot_S = H_D sigma per cell,
+    !>   H_D sigma = hbar theta_SH / ( 2 e mu0 Ms t_F ) ( n x J ),
+    !> with n the unit normal from the heavy metal into the ferromagnet and J the current density
+    !> in the heavy metal next to the cell. If sot_sigma is given (any entry nonzero) the
+    !> polarisation is taken from it instead, H_D sigma = hbar theta_SH |J| / ( 2 e mu0 Ms t_F )
+    !> sot_sigma / |sot_sigma|, and sot_n and the direction of J are not used: this lets a user
+    !> follow the sign convention of a paper. Sets useSOT. The torque is not the gradient of an
+    !> energy, so the energy minimizer is refused.
+    !> @param[inout] problem, the struct containing the current problem
+    !>-----------------------------------------
+    subroutine setupSOT( problem )
+    type(MicroMagProblem),intent(inout) :: problem
+    real(DP),parameter :: hbar = 1.054571817e-34_DP, qe = 1.602176634e-19_DP
+    real(DP) :: nh(3), c, jn, sn
+    integer :: i, ntot
+    logical :: explicitSigma
+    character(len=100) :: prog_str
+
+    problem%useSOT = .false.
+    if ( allocated(problem%sot_S) ) deallocate( problem%sot_S )
+    if ( .not. allocated(problem%sot_J) ) return
+    if ( problem%sot_theta .eq. 0.0_DP .or. .not. any( problem%sot_J .ne. 0.0_DP ) ) return
+
+    ntot = size( problem%Ms )
+    if ( size(problem%sot_J,1) .ne. ntot .or. size(problem%sot_J,2) .ne. 3 ) then
+        call abortMagTense( 'setupSOT: sot_J must have one row of three components per cell' )
+    endif
+    if ( problem%sot_tF .le. 0.0_DP ) then
+        call abortMagTense( 'setupSOT: the layer thickness sot_tF must be positive' )
+    endif
+    explicitSigma = .false.
+    if ( allocated(problem%sot_sigma) ) explicitSigma = any( problem%sot_sigma .ne. 0.0_DP )
+    if ( explicitSigma ) then
+        if ( size(problem%sot_sigma,1) .ne. ntot .or. size(problem%sot_sigma,2) .ne. 3 ) then
+            call abortMagTense( 'setupSOT: sot_sigma must have one row of three components per cell' )
+        endif
+    elseif ( norm2( problem%sot_n ) .le. 0.0_DP ) then
+        call abortMagTense( 'setupSOT: the normal sot_n is zero' )
+    endif
+    if ( problem%solver .eq. MicroMagSolverMinimizer ) then
+        call displayGUIMessage( 'The spin-orbit torque is not the gradient of an energy:' )
+        call displayGUIMessage( 'use the dynamic solver or the LL relaxation (ExplicitLL)' )
+        call abortMagTense( 'setupSOT: the energy minimizer cannot be used with a spin-orbit torque' )
+    endif
+
+    nh = problem%sot_n / norm2( problem%sot_n )
+    c = hbar * problem%sot_theta / ( 2.0_DP * qe * mu0 * problem%sot_tF )
+    allocate( problem%sot_S(ntot,3) )
+    problem%sot_S = 0.0_DP
+    do i = 1, ntot
+        if ( problem%Ms(i) .le. 0.0_DP ) cycle
+        if ( explicitSigma ) then
+            jn = norm2( problem%sot_J(i,:) )
+            if ( jn .eq. 0.0_DP ) cycle
+            sn = norm2( problem%sot_sigma(i,:) )
+            if ( sn .eq. 0.0_DP ) then
+                call abortMagTense( 'setupSOT: sot_sigma is zero in a cell that carries a current' )
+            endif
+            problem%sot_S(i,:) = c / problem%Ms(i) * jn * problem%sot_sigma(i,:) / sn
+            cycle
+        endif
+        problem%sot_S(i,1) = c / problem%Ms(i) * ( nh(2) * problem%sot_J(i,3) - nh(3) * problem%sot_J(i,2) )
+        problem%sot_S(i,2) = c / problem%Ms(i) * ( nh(3) * problem%sot_J(i,1) - nh(1) * problem%sot_J(i,3) )
+        problem%sot_S(i,3) = c / problem%Ms(i) * ( nh(1) * problem%sot_J(i,2) - nh(2) * problem%sot_J(i,1) )
+    enddo
+    problem%useSOT = .true.
+    write(prog_str,'(A,ES10.3,A,F7.3)') 'Spin-orbit torque: max |H_D| = ', maxval( norm2( problem%sot_S, dim=2 ) ), &
+        ' A/m, xi = ', problem%sot_xi
+    call displayGUIMessage( trim(prog_str) )
+    if ( explicitSigma ) call displayGUIMessage( '    sigma from sot_sigma; sot_n and the direction of sot_J not used' )
+
+    end subroutine setupSOT
+
+    !>-----------------------------------------
+    !> @brief
+    !> Adds the spin-orbit torque field H_D ( m x sigma ) + xi H_D sigma to the effective field
+    !> HeffX/HeffY/HeffZ, for the magnetization in gb_solution; called at the end of computeHeff.
+    !> In the Landau-Lifshitz form used here, dm/dt = -gamma m x H - alpha m x ( m x H ), the first
+    !> term of the field gives the damping-like torque gamma H_D m x ( sigma x m ) and the second
+    !> the field-like torque, each with its correction of relative size alpha/gamma H, as the
+    !> Landau-Lifshitz-Gilbert equation with these torques does.
+    !> The dynamic solver scales J with the time profile sot_profile; the LL relaxation at a
+    !> constant applied field uses a constant J.
+    !> @param[in] t the time
+    !>-----------------------------------------
+    subroutine addSOTField( t )
+    real(DP),intent(in) :: t
+    real(DP) :: s, xi, Sx, Sy, Sz
+    integer :: i, n, c, lo, hi
+
+    s = 1.0_DP
+    if ( gb_problem%solver .eq. MicroMagSolverDynamic .and. allocated(gb_problem%sot_profile) ) then
+        if ( size(gb_problem%sot_profile,1) .gt. 1 ) then
+            call interp1_MagTense( gb_problem%sot_profile(:,1), gb_problem%sot_profile(:,2), t, &
+                                   size(gb_problem%sot_profile,1), s )
+        elseif ( size(gb_problem%sot_profile,1) .eq. 1 ) then
+            s = gb_problem%sot_profile(1,2)
+        endif
+    endif
+    xi = gb_problem%sot_xi
+    n = size( HeffX )
+    do c = 1, cellBlocks(n)
+        lo = (c-1) * par_grain + 1
+        hi = min( c * par_grain, n )
+        !$omp task default(shared) firstprivate(lo, hi) private(i, Sx, Sy, Sz)
+        do i = lo, hi
+            Sx = s * gb_problem%sot_S(i,1)
+            Sy = s * gb_problem%sot_S(i,2)
+            Sz = s * gb_problem%sot_S(i,3)
+            HeffX(i) = HeffX(i) + gb_solution%My(i) * Sz - gb_solution%Mz(i) * Sy + xi * Sx
+            HeffY(i) = HeffY(i) + gb_solution%Mz(i) * Sx - gb_solution%Mx(i) * Sz + xi * Sy
+            HeffZ(i) = HeffZ(i) + gb_solution%Mx(i) * Sy - gb_solution%My(i) * Sx + xi * Sz
+        enddo
+        !$omp end task
+    enddo
+    !$omp taskwait
+
+    end subroutine addSOTField
+
+    !>-----------------------------------------
+    !> @brief
+    !> Prepares the Slonczewski spin-transfer torque: slonc_b = hbar J / ( e mu0 Ms d ) [A/m] and
+    !> the unit fixed-layer direction slonc_pu per cell. Sets useSlonc. The torque is not the
+    !> gradient of an energy, so the energy minimizer is refused.
+    !> @param[inout] problem, the struct containing the current problem
+    !>-----------------------------------------
+    subroutine setupSlonc( problem )
+    type(MicroMagProblem),intent(inout) :: problem
+    real(DP),parameter :: hbar = 1.054571817e-34_DP, qe = 1.602176634e-19_DP
+    real(DP) :: c, pn
+    integer :: i, ntot
+    character(len=120) :: prog_str
+
+    problem%useSlonc = .false.
+    if ( allocated(problem%slonc_b) ) deallocate( problem%slonc_b )
+    if ( allocated(problem%slonc_pu) ) deallocate( problem%slonc_pu )
+    if ( .not. allocated(problem%slonc_J) ) return
+    if ( problem%slonc_P .eq. 0.0_DP .or. .not. any( problem%slonc_J .ne. 0.0_DP ) ) return
+
+    ntot = size( problem%Ms )
+    if ( size(problem%slonc_J) .ne. ntot ) then
+        call abortMagTense( 'setupSlonc: slonc_J must have one value per cell' )
+    endif
+    if ( .not. allocated(problem%slonc_fixed) ) then
+        call abortMagTense( 'setupSlonc: the fixed-layer direction slonc_fixed is missing' )
+    endif
+    if ( size(problem%slonc_fixed,1) .ne. ntot .or. size(problem%slonc_fixed,2) .ne. 3 ) then
+        call abortMagTense( 'setupSlonc: slonc_fixed must have one row of three components per cell' )
+    endif
+    if ( problem%slonc_d .le. 0.0_DP ) then
+        call abortMagTense( 'setupSlonc: the free layer thickness slonc_d must be positive' )
+    endif
+    if ( problem%slonc_lambda .le. 0.0_DP ) then
+        call abortMagTense( 'setupSlonc: slonc_lambda must be positive' )
+    endif
+    if ( problem%solver .eq. MicroMagSolverMinimizer ) then
+        call displayGUIMessage( 'The Slonczewski torque is not the gradient of an energy:' )
+        call displayGUIMessage( 'use the dynamic solver or the LL relaxation (ExplicitLL)' )
+        call abortMagTense( 'setupSlonc: the energy minimizer cannot be used with a Slonczewski torque' )
+    endif
+
+    c = hbar / ( qe * mu0 * problem%slonc_d )
+    allocate( problem%slonc_b(ntot), problem%slonc_pu(ntot,3) )
+    problem%slonc_b = 0.0_DP
+    problem%slonc_pu = 0.0_DP
+    do i = 1, ntot
+        if ( problem%slonc_J(i) .eq. 0.0_DP .or. problem%Ms(i) .le. 0.0_DP ) cycle
+        pn = norm2( problem%slonc_fixed(i,:) )
+        if ( pn .le. 0.0_DP ) then
+            call abortMagTense( 'setupSlonc: slonc_fixed is zero in a cell that carries a current' )
+        endif
+        problem%slonc_pu(i,:) = problem%slonc_fixed(i,:) / pn
+        problem%slonc_b(i) = c * problem%slonc_J(i) / problem%Ms(i)
+    enddo
+    problem%useSlonc = .true.
+    write(prog_str,'(A,ES10.3,A)') 'Slonczewski torque: max |b_J| = ', &
+        maxval( abs( problem%slonc_b ) ), ' A/m'
+    call displayGUIMessage( trim(prog_str) )
+    write(prog_str,'(A,F7.3,A,F7.3,A,F7.3)') '    P = ', problem%slonc_P, ', Lambda = ', &
+        problem%slonc_lambda, ", eps' = ", problem%slonc_epsp
+    call displayGUIMessage( trim(prog_str) )
+
+    end subroutine setupSlonc
+
+    !>-----------------------------------------
+    !> @brief
+    !> Adds the field of the Slonczewski spin-transfer torque,
+    !>   H_SL = b_J [ eps ( m x p ) + eps' p ],
+    !>   eps = P Lambda^2 / ( ( Lambda^2 + 1 ) + ( Lambda^2 - 1 ) m . p ),
+    !> to the effective field HeffX/HeffY/HeffZ, for the magnetization in gb_solution; called at
+    !> the end of computeHeff. In the Gilbert form, dm/dt = -gamma0 m x H + alpha_G m x dm/dt,
+    !> the field gives the damping-like torque gamma0 b_J eps m x ( p x m ), which turns m towards
+    !> p for b_J > 0, and the field-like torque of a field b_J eps' p; the Landau-Lifshitz form
+    !> integrated here then carries the alpha corrections of both, as mumax3 does.
+    !> The dynamic solver scales J with the time profile slonc_prof; the LL relaxation at a
+    !> constant applied field uses a constant J.
+    !> @param[in] t the time
+    !>-----------------------------------------
+    subroutine addSloncField( t )
+    real(DP),intent(in) :: t
+    real(DP) :: s, l2, P, ep, b, eps, mp, px, py, pz, mx, my, mz
+    integer :: i, n, c, lo, hi
+
+    s = 1.0_DP
+    if ( gb_problem%solver .eq. MicroMagSolverDynamic .and. allocated(gb_problem%slonc_prof) ) then
+        if ( size(gb_problem%slonc_prof,1) .gt. 1 ) then
+            call interp1_MagTense( gb_problem%slonc_prof(:,1), gb_problem%slonc_prof(:,2), t, &
+                                   size(gb_problem%slonc_prof,1), s )
+        elseif ( size(gb_problem%slonc_prof,1) .eq. 1 ) then
+            s = gb_problem%slonc_prof(1,2)
+        endif
+    endif
+    l2 = gb_problem%slonc_lambda**2
+    P = gb_problem%slonc_P
+    ep = gb_problem%slonc_epsp
+    n = size( HeffX )
+    do c = 1, cellBlocks(n)
+        lo = (c-1) * par_grain + 1
+        hi = min( c * par_grain, n )
+        !$omp task default(shared) firstprivate(lo, hi) private(i, b, px, py, pz, mx, my, mz, mp, eps)
+        do i = lo, hi
+            b = s * gb_problem%slonc_b(i)
+            if ( b .eq. 0.0_DP ) cycle
+            px = gb_problem%slonc_pu(i,1)
+            py = gb_problem%slonc_pu(i,2)
+            pz = gb_problem%slonc_pu(i,3)
+            mx = gb_solution%Mx(i)
+            my = gb_solution%My(i)
+            mz = gb_solution%Mz(i)
+            mp = mx * px + my * py + mz * pz
+            eps = P * l2 / ( ( l2 + 1.0_DP ) + ( l2 - 1.0_DP ) * mp )
+            HeffX(i) = HeffX(i) + b * ( eps * ( my * pz - mz * py ) + ep * px )
+            HeffY(i) = HeffY(i) + b * ( eps * ( mz * px - mx * pz ) + ep * py )
+            HeffZ(i) = HeffZ(i) + b * ( eps * ( mx * py - my * px ) + ep * pz )
+        enddo
+        !$omp end task
+    enddo
+    !$omp taskwait
+
+    end subroutine addSloncField
+
+    !>-----------------------------------------
+    !> @brief
+    !> Adds the field of the Zhang-Li spin-transfer torque to the effective field HeffX/HeffY/HeffZ,
+    !> for the magnetization in gb_solution; called at the end of computeHeff. With
+    !> g = ( u . grad ) m = A_stt m, perpendicular to m, the field is
+    !>   H_STT = -1/gamma0 ( m x g + beta g ).
+    !> In the Gilbert form, dm/dt = -gamma0 m x H + alpha_G m x dm/dt, it gives the two torques
+    !> -g + beta m x g. The solver integrates the Landau-Lifshitz form
+    !> dm/dt = -gamma m x H - alpha m x ( m x H ) with gamma = gamma0 / ( 1 + alpha_G^2 ) and
+    !> alpha = alpha_G gamma0 / ( 1 + alpha_G^2 ), in which the same field gives
+    !>   -( 1 + alpha_G beta ) / ( 1 + alpha_G^2 ) g + ( beta - alpha_G ) / ( 1 + alpha_G^2 ) m x g,
+    !> the Landau-Lifshitz form of the Zhang-Li torque. gamma0 = gamma + alpha^2 / gamma follows
+    !> from the two coefficients of the solver.
+    !> The dynamic solver scales J with the time profile stt_profile; the LL relaxation at a
+    !> constant applied field uses a constant J.
+    !> @param[in] t the time
+    !>-----------------------------------------
+    subroutine addSTTField( t )
+    real(DP),intent(in) :: t
+    real(DP) :: s, a, g, c, beta, gx, gy, gz, w
+    integer :: i, j, n, b, lo, hi
+
+    s = 1.0_DP
+    if ( gb_problem%solver .eq. MicroMagSolverDynamic .and. allocated(gb_problem%stt_profile) ) then
+        if ( size(gb_problem%stt_profile,1) .gt. 1 ) then
+            call interp1_MagTense( gb_problem%stt_profile(:,1), gb_problem%stt_profile(:,2), t, &
+                                   size(gb_problem%stt_profile,1), s )
+        elseif ( size(gb_problem%stt_profile,1) .eq. 1 ) then
+            s = gb_problem%stt_profile(1,2)
+        endif
+    endif
+
+    !-s / gamma0
+    a = alpha( t, gb_problem )
+    g = gb_problem%gamma
+    c = -s * g / ( g * g + a * a )
+    beta = gb_problem%stt_beta
+
+    !g = A_stt m row by row from the CSR copy (exportSTTcsr), in one pass with the field, in
+    !blocks of cells as OpenMP tasks like the other per-cell loops
+    n = size( HeffX )
+    do b = 1, cellBlocks(n)
+        lo = (b-1) * par_grain + 1
+        hi = min( b * par_grain, n )
+        !$omp task default(shared) firstprivate(lo, hi) private(i, j, gx, gy, gz, w)
+        do i = lo, hi
+            gx = 0.0_DP
+            gy = 0.0_DP
+            gz = 0.0_DP
+            do j = gb_stt_ptr(i), gb_stt_ptr(i+1) - 1
+                w = gb_stt_val(j)
+                gx = gx + w * gb_solution%Mx(gb_stt_col(j))
+                gy = gy + w * gb_solution%My(gb_stt_col(j))
+                gz = gz + w * gb_solution%Mz(gb_stt_col(j))
+            enddo
+            HeffX(i) = HeffX(i) + c * ( gb_solution%My(i) * gz - gb_solution%Mz(i) * gy + beta * gx )
+            HeffY(i) = HeffY(i) + c * ( gb_solution%Mz(i) * gx - gb_solution%Mx(i) * gz + beta * gy )
+            HeffZ(i) = HeffZ(i) + c * ( gb_solution%Mx(i) * gy - gb_solution%My(i) * gx + beta * gz )
+        enddo
+        !$omp end task
+    enddo
+    !$omp taskwait
+
+    end subroutine addSTTField
+
+    !>-----------------------------------------
+    !> @brief
+    !> Adds the field of the Dzyaloshinskii-Moriya interaction to the exchange field HjX/HjY/HjZ,
+    !> so it has to be called right after updateExchangeTerms. The operator A_dmi (3 ntot x 3 ntot,
+    !> built with the exchange operator in ExchangeSushi) acts on [mx; my; mz] and gives mu0 Ms H.
+    !> The DMI energy is quadratic in m like the exchange energy, so -1/2 mu0 sum Ms V m . Hj is
+    !> then the sum of the two; computeEnergies separates them for the returned energies.
+    !> @param[in] problem, the struct containing the current problem
+    !> @param[inout] solution, struct containing the current solution
+    !>-----------------------------------------
+    subroutine addDMIField( problem, solution )
+    type(MicroMagProblem),intent(in) :: problem
+    type(MicroMagSolution),intent(inout) :: solution
+
+    integer :: stat, ntot
+    type(MATRIX_DESCR) :: descr
+    real(DP), dimension(:), allocatable :: m3, h3
+
+    descr%type = SPARSE_MATRIX_TYPE_GENERAL
+    descr%mode = SPARSE_FILL_MODE_FULL
+    descr%diag = SPARSE_DIAG_NON_UNIT
+
+    ntot = problem%grid%nx * problem%grid%ny * problem%grid%nz
+    allocate( m3(3*ntot), h3(3*ntot) )
+    m3(1:ntot) = solution%Mx
+    m3(ntot+1:2*ntot) = solution%My
+    m3(2*ntot+1:3*ntot) = solution%Mz
+    stat = mkl_sparse_d_mv ( SPARSE_OPERATION_NON_TRANSPOSE, 1.0_DP, problem%A_dmi, descr, m3, 0.0_DP, h3 )
+    solution%HjX = solution%HjX + h3(1:ntot) * problem%Dfact
+    solution%HjY = solution%HjY + h3(ntot+1:2*ntot) * problem%Dfact
+    solution%HjZ = solution%HjZ + h3(2*ntot+1:3*ntot) * problem%Dfact
+    deallocate( m3, h3 )
+
+    end subroutine addDMIField
 
     !>-----------------------------------------
     !> Loops over the cells of the per-evaluation work. computeHeff, the minimizer and the
@@ -1949,14 +2394,28 @@
     !>-----------------------------------------
     subroutine initExchangeGpu( problem )
     type(MicroMagProblem),intent(in) :: problem
-    integer :: status, nnz
+    integer :: status, nnz, dmiStatus, dmiNnz
     character(len=100) :: prog_str
 
     gb_exch_gpu = .false.
+    gb_dmi_gpu = .false.
 #if USE_CUDA
     if ( problem%useCuda .ne. useCudaTrue ) return
     call cudaExchangeInit( problem%A_exch, 2.0_DP * problem%Jfact, status, nnz )
     gb_exch_gpu = ( status .eq. 0 )
+    !The DMI operator rides along with the exchange operator; without it on the GPU the DMI field
+    !is added on the CPU (addDMIField)
+    if ( gb_exch_gpu .and. problem%useDMI ) then
+        call cudaExchangeInit( problem%A_dmi, [ problem%Dfact, problem%Dfact, problem%Dfact ], dmiStatus, dmiNnz, &
+                               dmi=.true. )
+        gb_dmi_gpu = ( dmiStatus .eq. 0 )
+        if ( gb_dmi_gpu ) then
+            write(prog_str,'(A,I0,A)') 'DMI field on the GPU (', dmiNnz, ' non-zeros)'
+        else
+            write(prog_str,'(A,I3,A)') 'DMI field on the CPU (GPU upload failed, status ', dmiStatus, ')'
+        endif
+        call displayGUIMessage( trim(prog_str) )
+    endif
     select case ( status )
     case ( 0 )
         write(prog_str,'(A,I0,A,F6.2,A)') 'Exchange field on the GPU (', nnz, ' non-zeros, ', &
@@ -2516,6 +2975,10 @@ end subroutine updateDemagfieldDipFmm
     !Exhange term matrix
     call ComputeExchangeTerm3D( problem%grid, problem%A_exch, problem, solution )
     call initExchangeGpu( problem )
+
+    !Spin-transfer torque: ( u . grad ) per cell (see addSTTField)
+    call ComputeSTTOperator( problem )
+    if ( problem%useSTT ) call exportSTTcsr( problem )
 
 
     call trace%end( "initializeInteractionMatrices", itimer=itimer, verbose=1 )

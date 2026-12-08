@@ -54,6 +54,8 @@ module ExchangeCellHessian
 
     !>-----------------------------------------
     !> @brief Builds the exchange matrix of an unstructured grid with the cell Hessian operator.
+    !> Stops with abortMagTense (a MATLAB error in the MEX, an error stop elsewhere) when the mesh
+    !> cannot carry the fit, e.g. cells without a live face neighbour or a mesh of a few cells.
     !> @param[in] grid the grid (tetrahedra: nodes, elements; prisms: pts, abc)
     !> @param[in] pbc periodic exchange along x, y, z
     !> @param[in] A0n exchange stiffness per cell, normalised as for the Direct Laplacian
@@ -70,6 +72,31 @@ module ExchangeCellHessian
     real(dp), intent(in) :: Aint(:,:)
     type(MicroMagGridInfo), intent(inout) :: GridInfo
     type(sparse_matrix_t), intent(out) :: Aexch_matrix
+    character(len=:), allocatable :: failure
+
+        !The stop comes after buildCellHessian has returned: its work arrays are then released, and
+        !it is outside the parallel loop of assemble (abortMagTense must not be called in one)
+        call buildCellHessian( grid, pbc, A0n, phase, Aint, GridInfo, Aexch_matrix, failure )
+        if ( len(failure) .gt. 0 ) then
+            call displayGUIMessage( failure )
+            call abortMagTense( failure )
+        endif
+
+    end subroutine computeExchangeCellHessian
+
+
+    !>-----------------------------------------
+    !> The work of computeExchangeCellHessian; failure is empty on success, else the reason
+    !---------------------------------------------------------------------------
+    subroutine buildCellHessian( grid, pbc, A0n, phase, Aint, GridInfo, Aexch_matrix, failure )
+    type(MicroMagGrid), intent(in) :: grid
+    logical, intent(in) :: pbc(3)
+    real(dp), intent(in) :: A0n(:)
+    integer, intent(in) :: phase(:)
+    real(dp), intent(in) :: Aint(:,:)
+    type(MicroMagGridInfo), intent(inout) :: GridInfo
+    type(sparse_matrix_t), intent(out) :: Aexch_matrix
+    character(len=:), allocatable, intent(out) :: failure
 
     real(dp), allocatable :: cen(:,:), vol(:), bfC(:,:), bfN(:,:), nbOff(:,:), stOff(:,:), cooV(:)
     integer, allocatable :: nbPtr(:), nbIdx(:), bfOwner(:), bfPtr(:), bfIdx(:)
@@ -77,7 +104,10 @@ module ExchangeCellHessian
     logical, allocatable :: live(:)
     real(dp) :: per(3), lo(3), hi(3)
     integer :: N, nGrown, nRankDef, nBad, stMin, stMax, nbf
+    integer :: nIsolated, nUnder, nNonFinite, nLapack, iBad, ndBad, nrBad, k
     character(len=256) :: msg
+
+        failure = ''
 
         !--- live cells, centroids, extent and periods
         call cellGeometry( grid, pbc, A0n, N, live, cen, vol, lo, hi, per )
@@ -104,7 +134,33 @@ module ExchangeCellHessian
 
         !--- the fits
         call assemble( N, cen, live, A0n, phase, Aint, stPtr, stIdx, stOff, bfPtr, bfIdx, bfC, bfN, &
-                       cooR, cooC, cooV, nRankDef )
+                       cooR, cooC, cooV, nRankDef, nIsolated, nUnder, nNonFinite, nLapack, iBad )
+
+        !--- a degenerate mesh: report the reason, the caller stops
+        if ( nIsolated + nUnder + nNonFinite + nLapack .gt. 0 ) then
+            ndBad = stPtr(iBad+1) - stPtr(iBad)
+            nrBad = ndBad + bfPtr(iBad+1) - bfPtr(iBad)
+            do k = stPtr(iBad), stPtr(iBad+1) - 1
+                nrBad = nrBad + bfPtr(stIdx(k)+1) - bfPtr(stIdx(k))
+            enddo
+            failure = 'Cell Hessian exchange: the stencil fit cannot be made for ' // &
+                itoa(nIsolated + nUnder + nNonFinite + nLapack) // ' of ' // itoa(count(live)) // &
+                ' magnetic cells (cell ' // itoa(iBad) // ': ' // itoa(ndBad) // ' neighbouring cells, ' // &
+                itoa(nrBad) // ' fit rows; a fit needs at least 1 neighbour and ' // itoa(nUnk) // ' rows).'
+            if ( nIsolated .gt. 0 ) failure = failure // ' ' // itoa(nIsolated) // &
+                ' cells share no face with another magnetic cell.'
+            if ( nUnder .gt. 0 ) failure = failure // ' ' // itoa(nUnder) // &
+                ' fits are underdetermined (too few cells in the stencil).'
+            if ( nNonFinite .gt. 0 ) failure = failure // ' ' // itoa(nNonFinite) // &
+                ' cells have a neighbour with the same centroid.'
+            if ( nLapack .gt. 0 ) failure = failure // ' ' // itoa(nLapack) // &
+                ' least squares solves (dgelsd) failed.'
+            failure = failure // ' The mesh is degenerate or has too few cells.'
+            if ( grid%gridType .eq. gridTypeTetrahedron ) failure = failure // &
+                ' Check that the tetrahedra share faces: a Delaunay tessellation of nm-scale' // &
+                ' coordinates can collapse to a few disjoint elements, so triangulate in scaled units.'
+            return
+        endif
 
         call create_CSR_matrix( cooR, cooC, cooV, N, N, 0._dp, Aexch_matrix )
         call create_COO_values_from_CSR( Aexch_matrix, GridInfo )
@@ -115,7 +171,17 @@ module ExchangeCellHessian
         call displayGUIMessage( trim(msg) )
         if ( any(pbc) ) call displayGUIMessage( 'Cell Hessian exchange: periodic along the exchPBC directions only' )
 
-    end subroutine computeExchangeCellHessian
+    end subroutine buildCellHessian
+
+
+    !> An integer as text, without blanks
+    function itoa( v ) result( s )
+    integer, intent(in) :: v
+    character(len=:), allocatable :: s
+    character(len=16) :: buf
+        write(buf,'(I0)') v
+        s = trim(buf)
+    end function itoa
 
 
     !>-----------------------------------------
@@ -186,13 +252,18 @@ module ExchangeCellHessian
     !> The constrained least squares fit of every live cell and the matrix entries
     !---------------------------------------------------------------------------
     subroutine assemble( N, cen, live, A0n, phase, Aint, stPtr, stIdx, stOff, bfPtr, bfIdx, bfC, bfN, &
-                         cooR, cooC, cooV, nRankDef )
+                         cooR, cooC, cooV, nRankDef, nIsolated, nUnder, nNonFinite, nLapack, iFirstBad )
     integer, intent(in) :: N, phase(:), stPtr(:), stIdx(:), bfPtr(:), bfIdx(:)
     real(dp), intent(in) :: cen(:,:), A0n(:), Aint(:,:), bfC(:,:), bfN(:,:), stOff(:,:)
     logical, intent(in) :: live(:)
     integer, allocatable, intent(out) :: cooR(:), cooC(:)
     real(dp), allocatable, intent(out) :: cooV(:)
     integer, intent(out) :: nRankDef
+    !> Cells whose fit cannot be made, by cause: no live neighbour (empty stencil), fewer rows than
+    !> unknowns, a non-finite fit matrix (coincident centroids), dgelsd failure; and the first of
+    !> them. They are only counted here: the caller stops after the parallel loop, since
+    !> abortMagTense must not be called from inside a parallel region.
+    integer, intent(out) :: nIsolated, nUnder, nNonFinite, nLapack, iFirstBad
 
     integer, allocatable :: rowStart(:)
     integer :: i, k, j, nd, nc, nr, f, o, kk, info, rank, lwork, ldb, e
@@ -208,10 +279,15 @@ module ExchangeCellHessian
         enddo
         allocate( cooR(rowStart(N+1)-1), cooC(rowStart(N+1)-1), cooV(rowStart(N+1)-1) )
         nRankDef = 0
+        nIsolated = 0
+        nUnder = 0
+        nNonFinite = 0
+        nLapack = 0
+        iFirstBad = huge(1)
 
         !$OMP PARALLEL DO SCHEDULE(dynamic,64) DEFAULT(shared) &
         !$OMP PRIVATE(i,k,j,nd,nc,nr,f,o,kk,info,rank,lwork,ldb,e,A,B,S,work,w,lap,iwork,d,df,nrm,dOwner,scl,ell,wq,Aij,diag,iwq) &
-        !$OMP REDUCTION(+:nRankDef)
+        !$OMP REDUCTION(+:nRankDef,nIsolated,nUnder,nNonFinite,nLapack) REDUCTION(min:iFirstBad)
         do i = 1, N
             if ( .not. live(i) ) cycle
             nd = stPtr(i+1) - stPtr(i)
@@ -221,6 +297,23 @@ module ExchangeCellHessian
                 nc = nc + bfPtr(stIdx(k)+1) - bfPtr(stIdx(k))
             enddo
             nr = nd + nc
+
+            !A fit needs at least one neighbour (the data) and as many rows as unknowns. A cell with
+            !no live face neighbour, or a mesh of a few cells (e.g. a Delaunay tessellation that
+            !collapsed), gives neither; before this check the empty stencil made the length scale
+            !tiny(), the fit matrix overflowed to NaN, and dgelsd refused it and crashed the host.
+            !The row of a failed cell is zeroed and the caller stops.
+            if ( nd .lt. 1 .or. nr .lt. nUnk ) then
+                if ( nd .lt. 1 ) then
+                    nIsolated = nIsolated + 1
+                else
+                    nUnder = nUnder + 1
+                endif
+                iFirstBad = min( iFirstBad, i )
+                call zeroRow( i, nd )
+                cycle
+            endif
+
             ldb = max( nr, nUnk )
             allocate( A(nr,nUnk), B(ldb,max(nd,1)), S(nUnk), w(nr), lap(max(nd,1)) )
 
@@ -269,11 +362,35 @@ module ExchangeCellHessian
                 B(k,k) = w(k)
             enddo
 
+            !Coincident centroids (zero offsets) give infinite weights; MKL refuses a matrix with
+            !NaN or Inf entries ("Parameter 4 was incorrect on entry to DGELSD")
+            if ( .not. all( abs(A) .le. huge(1._dp) ) ) then
+                nNonFinite = nNonFinite + 1
+                iFirstBad = min( iFirstBad, i )
+                call zeroRow( i, nd )
+                deallocate( A, B, S, w, lap )
+                cycle
+            endif
+
             call dgelsd( nr, nUnk, nd, A, nr, B, ldb, S, rcondFit, rank, wq, -1, iwq, info )
-            lwork = int( wq(1) )
+            if ( info .ne. 0 ) then
+                nLapack = nLapack + 1
+                iFirstBad = min( iFirstBad, i )
+                call zeroRow( i, nd )
+                deallocate( A, B, S, w, lap )
+                cycle
+            endif
+            lwork = max( 1, int( wq(1) ) )
             allocate( work(lwork), iwork(max(1,iwq(1))) )
             call dgelsd( nr, nUnk, nd, A, nr, B, ldb, S, rcondFit, rank, work, lwork, iwork, info )
-            if ( info .ne. 0 .or. rank .lt. nUnk ) nRankDef = nRankDef + 1
+            if ( info .ne. 0 ) then
+                nLapack = nLapack + 1
+                iFirstBad = min( iFirstBad, i )
+                call zeroRow( i, nd )
+                deallocate( A, B, S, w, lap, work, iwork )
+                cycle
+            endif
+            if ( rank .lt. nUnk ) nRankDef = nRankDef + 1
 
             !trace of the fitted Hessian: rows 4-6 of the solution, back in physical units
             lap(1:nd) = ( B(4,1:nd) + B(5,1:nd) + B(6,1:nd) ) / scl**2
@@ -294,6 +411,23 @@ module ExchangeCellHessian
             deallocate( A, B, S, w, lap, work, iwork )
         enddo
         !$OMP END PARALLEL DO
+
+        contains
+
+        !> The row of a cell whose fit failed: its entries with zero values, so that the COO arrays
+        !> are defined throughout
+        subroutine zeroRow( ic, ndc )
+        integer, intent(in) :: ic, ndc
+        integer :: m
+            do m = 1, ndc
+                cooR(rowStart(ic)+m-1) = ic
+                cooC(rowStart(ic)+m-1) = stIdx(stPtr(ic)+m-1)
+                cooV(rowStart(ic)+m-1) = 0._dp
+            enddo
+            cooR(rowStart(ic+1)-1) = ic
+            cooC(rowStart(ic+1)-1) = ic
+            cooV(rowStart(ic+1)-1) = 0._dp
+        end subroutine zeroRow
 
     end subroutine assemble
 

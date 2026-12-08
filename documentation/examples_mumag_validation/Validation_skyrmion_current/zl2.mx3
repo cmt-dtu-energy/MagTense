@@ -1,0 +1,18 @@
+SetGridSize(64, 64, 1)
+SetCellSize(1e-09, 1e-09, 1e-09)
+SetPBC(1, 1, 0)
+Msat = 580000.0
+Aex = 1.5e-11
+Ku1 = 588633.6462664787
+anisU = vector(0, 0, 1)
+Dind = 0.003
+EnableDemag = false
+OutputFormat = OVF2_TEXT
+m.LoadFile("relaxed.ovf")
+minimize()
+alpha = 0.1
+Pol = 0.5
+xi = 0.2
+J = vector(400000000000.0, 0, 0)
+autosave(m, 1e-11)
+run(4e-10)

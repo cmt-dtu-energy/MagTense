@@ -124,12 +124,69 @@ switching fields, the energies and the number of field evaluations each method
 needed.
 
 ----------------------------------------
+DMI and spin-torque examples
+----------------------------------------
+
+.. list-table::
+   :widths: 16 42 42
+   :header-rows: 1
+
+   * - Example
+     - Matlab
+     - Python
+   * - DMI standard problems
+     - `DMI_standard_problem.m <https://github.com/cmt-dtu-energy/MagTense/blob/master/matlab/examples/Micromagnetism/DMI_standard_problem/DMI_standard_problem.m>`_
+     - `dmi_standard_problem.py <https://github.com/cmt-dtu-energy/MagTense/blob/master/python/examples/micromagnetism/DMI_standard_problem/dmi_standard_problem.py>`_
+   * - Domain walls under current
+     - `Domain_wall_current.m <https://github.com/cmt-dtu-energy/MagTense/blob/master/matlab/examples/Micromagnetism/Domain_wall_current/Domain_wall_current.m>`_
+     - `domain_wall_current.py <https://github.com/cmt-dtu-energy/MagTense/blob/master/python/examples/micromagnetism/Domain_wall_current/domain_wall_current.py>`_
+   * - Slonczewski nanopillar
+     - `Slonczewski_nanopillar.m <https://github.com/cmt-dtu-energy/MagTense/blob/master/matlab/examples/Micromagnetism/Slonczewski_nanopillar/Slonczewski_nanopillar.m>`_
+     - `slonczewski_nanopillar.py <https://github.com/cmt-dtu-energy/MagTense/blob/master/python/examples/micromagnetism/Slonczewski_nanopillar/slonczewski_nanopillar.py>`_
+   * - Skyrmion under current
+     - `Skyrmion_current.m <https://github.com/cmt-dtu-energy/MagTense/blob/master/matlab/examples/Micromagnetism/Skyrmion_current/Skyrmion_current.m>`_
+     - `skyrmion_current.py <https://github.com/cmt-dtu-energy/MagTense/blob/master/python/examples/micromagnetism/Skyrmion_current/skyrmion_current.py>`_
+
+* **DMI standard problems** - the four problems of Cortés-Ortuño *et al.*
+  (New J. Phys. 20, 113015, 2018): the tilt at the ends of a wire against the
+  boundary value problem of the paper, the skyrmion in a disk on tetrahedra
+  and prisms, the skyrmion in a FeGe cylinder, and the spin-wave dispersion
+  of a stripe, with interfacial and bulk DMI. See :ref:`DMI validation`.
+* **Domain walls under current** - a domain wall in a perpendicular strip
+  driven by the damping-like spin-orbit torque (Néel wall, interfacial DMI)
+  and by the Zhang-Li torque (with and without DMI): the velocity against
+  mumax3 and against the one-dimensional model. See
+  :ref:`Spin-orbit torque validation` and :ref:`Spin-transfer torque validation`.
+* **Slonczewski nanopillar** - the free layer of a nanopillar with exchange
+  and demagnetization under the Slonczewski torque: a precession of growing
+  amplitude and a reversal, against mumax3. See
+  :ref:`Slonczewski torque validation`.
+* **Skyrmion under current** - a Néel skyrmion driven by the Zhang-Li torque
+  (:math:`\beta = 0`, :math:`\alpha`, :math:`2\alpha`) and by the spin-orbit
+  torque: the velocity against mumax3, the skyrmion Hall angle against the
+  Thiele equation, no Hall angle for :math:`\beta = \alpha`, and the reversed
+  current. See :ref:`Skyrmion under current`.
+
+These take ``ShowTheResult`` (Matlab, default true) or ``plotting`` and
+``figpath`` (Python, plotting by default when run as a script) and
+``use_CUDA`` / ``cuda`` (default true, as for the standard problems; set it
+to false with the CPU build, or run the Python scripts with the word
+``cpu``). Each returns the list of checks that the test suites apply. The
+results of mumax3 and the values of the paper they are compared with are
+tabulated in ``documentation/examples_mumag_validation`` (folders
+``Validation_DMI_standard_problem``, ``Validation_domain_wall_current``,
+``Validation_Slonczewski`` and ``Validation_skyrmion_current``), together
+with the mumax3 input files that produced them; MagTense never runs another
+code.
+
+----------------------------------------
 Feature tests
 ----------------------------------------
 
 These live in ``matlab/examples/Micromagnetism/MagTense_tests`` and in
-``python/examples/micromagnetism/MagTense_tests``, and each of them compares
-against an analytical result rather than against a reference simulation.
+``python/examples/micromagnetism/MagTense_tests``. Most of them compare
+against an analytical result; where one compares with another code, that
+code's results are read from ``documentation/examples_mumag_validation``.
 
 .. list-table::
    :widths: 26 74
@@ -157,6 +214,29 @@ against an analytical result rather than against a reference simulation.
        and on a grain mesh. Exchange-coupled moments across the periodic
        boundary must end up identical. See
        :ref:`Periodic exchange boundaries`.
+   * - ``avgprism_farfield_test``
+     - The volume-averaged prism-prism tensor of two cubes from touching to
+       200 cells apart, along an axis and a generic direction, against a
+       16-point Gauss average of the point tensor. See
+       :ref:`Cell-averaged versus point-evaluated tensor`.
+   * - ``prism_directlaplacian_test``
+     - The Direct Laplacian exchange operator on uniform, graded and grain
+       prism meshes, exact for linear fields. See
+       :ref:`Exchange on unstructured meshes`.
+   * - ``tetra_exchange_test``
+     - The exchange field on Kuhn and jittered tetrahedral meshes against an
+       analytical helix. See :ref:`Exchange on unstructured meshes`.
+   * - ``unstructured_exchange_test``
+     - The cell Hessian exchange operator on irregular tetrahedra and prisms
+       against fields with a known Laplacian: free surfaces, periodic
+       boundaries and a curved boundary, with the error falling under
+       refinement. See
+       :ref:`Exchange on unstructured meshes`.
+   * - ``symmetric_exchange_test``
+     - The symmetric Sushi operator on the same meshes: symmetry, constants in
+       the kernel, no growing modes, the 7-point Laplacian on uniform prisms,
+       conservation and decay of the exchange energy, and the interface
+       exchange ``A_int``. See :ref:`Exchange across a material interface`.
    * - ``shape_correction_test``
      - Both the shape anisotropy (shape-dependent demagnetisation) and the magnetocrystalline anisotropy give uniaxial anisotropy energies. The shape correction field rewrites the shape anisotropy so it precisely cancels the magnetocrystalline contribution. Consequently, in a successful test the magnetization stays put. A second
        check uses an unstructured mesh refined at one end. For a uniform
@@ -165,6 +245,30 @@ against an analytical result rather than against a reference simulation.
    * - ``temperature_test``
      - Thermal fluctuations against the analytical angular diffusion of
        non-interacting moments. See :ref:`Thermal fluctuations`.
+   * - ``dmi_test``
+     - Interfacial and bulk DMI on prisms, tetrahedra and the uniform grid:
+       energy and field of smooth states, the symmetry of the operator, the
+       separate DMI energy, the tilt at a free edge and the kink where
+       :math:`D` jumps against their analytical profiles, and the uniform
+       grid against unstructured prisms. See
+       :ref:`Dzyaloshinskii-Moriya interaction`.
+   * - ``sot_test``
+     - Spin-orbit torque on non-interacting moments against closed solutions:
+       static tilt, field-like term, decay and precession, a current per
+       cell, the polarization given with ``sot_sigma``, the time profile and
+       the surface-current helper. See
+       :ref:`Spin-orbit torque`.
+   * - ``stt_test``
+     - Zhang-Li spin-transfer torque on a spin helix against its closed
+       solution on the uniform grid, prisms and tetrahedra, the direction of
+       the current, a current per cell and the time profile. See
+       :ref:`Spin-transfer torque`.
+   * - ``slonczewski_test``
+     - Slonczewski spin-transfer torque on non-interacting moments against
+       closed solutions and mumax3, for :math:`\Lambda = 1` and 2 and with
+       :math:`\varepsilon'`, the static tilt, the switching threshold, a
+       current and fixed layer per cell and the time profile. See
+       :ref:`Slonczewski torque validation`.
 
 ----------------------------------------
 Other examples

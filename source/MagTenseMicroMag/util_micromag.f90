@@ -295,6 +295,20 @@ module UTIL_MICROMAG
         values_reduced_COO  = pack(values,mask1D)
         deallocate(mask1D)
 
+        !A matrix without a single entry above eps_criteria is kept as explicit zeros on the
+        !diagonal: MKL handles an empty matrix badly (the COO export in create_COO_values_from_CSR
+        !and the products in the solver then crash the host), see ComputeZeroExchangeOperator. It
+        !happens e.g. for the symmetric exchange operator of a mesh whose cells share no face.
+        if ( size(values_reduced_COO) .eq. 0 .and. min(K,N) .gt. 0 ) then
+            deallocate( rows_reduced_COO, columns_reduced_COO, values_reduced_COO )
+            allocate( rows_reduced_COO(min(K,N)), columns_reduced_COO(min(K,N)), values_reduced_COO(min(K,N)) )
+            do nnz = 1, min(K,N)
+                rows_reduced_COO(nnz) = nnz
+                columns_reduced_COO(nnz) = nnz
+            enddo
+            values_reduced_COO = 0._dp
+        endif
+
 
     
 

@@ -127,7 +127,7 @@ class HysteresisSolverTests(unittest.TestCase):
         self.assertEqual(result[12], 80)
 
         # The diagnostics are not in the list but on the problem, unsliced for a static run
-        self.assertEqual(problem.E_out.shape, (2, 3, 4))
+        self.assertEqual(problem.E_out.shape, (2, 3, 5))
         np.testing.assert_array_equal(problem.n_feval, [100, 101, 102])
         np.testing.assert_array_equal(problem.min_iter, [200, 201, 202])
         np.testing.assert_array_equal(problem.min_status, [-1, -1, -1])
@@ -202,7 +202,7 @@ class HysteresisSolverTests(unittest.TestCase):
         np.testing.assert_array_equal(result[10], [60.0, 61.0])
 
         # The diagnostics are sliced to the accepted steps as well
-        self.assertEqual(problem.E_out.shape, (2, 2, 4))
+        self.assertEqual(problem.E_out.shape, (2, 2, 5))
         np.testing.assert_array_equal(problem.n_feval, [100, 101])
         np.testing.assert_array_equal(problem.min_torque, [1e-6, 1e-6])
         np.testing.assert_array_equal(problem.min_eig, [0.5, 0.5])

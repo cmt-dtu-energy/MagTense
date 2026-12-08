@@ -51,9 +51,9 @@ The solution struct contains
      - Number of accepted applied-field steps. Only meaningful for
        :ref:`Adaptive hysteresis`.
    * - ``E``
-     - ``(nt, nt_Hext, 4)``
+     - ``(nt, nt_Hext, 5)``
      - Energies in J in the order exchange, external (Zeeman),
-       demagnetization, anisotropy. Always filled at the last output time; at
+       demagnetization, anisotropy, DMI. Always filled at the last output time; at
        the other output times only when ``ReturnHall`` is set (the entries are
        zero otherwise).
    * - ``n_feval``
@@ -88,6 +88,12 @@ case, so that it is non-negative, and the polynomial documented in
 :ref:`Magnetocrystalline anisotropy` plus the cubic :math:`K_1`, :math:`K_2`
 terms otherwise. Dividing by :math:`\tfrac{1}{2}\mu_0 M_s^2 V` gives the
 reduced energies used by the mumag standard problems.
+
+The fifth term is the energy of the :ref:`Dzyaloshinskii-Moriya interaction`,
+zero when there is none. The DMI *field* is part of the returned exchange
+field, but its energy is kept out of the exchange term, so that the first term
+is the exchange energy alone. The :ref:`Spin-orbit torque` and the
+:ref:`Spin-transfer torque` have neither a returned field nor an energy.
 
 .. note::
    The four ``H_*`` arrays are evaluated from the stored solution at the
@@ -160,7 +166,7 @@ unchanged. Their meaning is given in the Matlab table above:
 
 .. code-block:: python
 
-    problem.E_out       # (nt, nt_h_ext, 4): exchange, external, demag, anisotropy [J]
+    problem.E_out       # (nt, nt_h_ext, 5): exchange, external, demag, anisotropy, DMI [J]
     problem.n_feval     # (nt_h_ext,) effective-field evaluations per applied field
     problem.min_iter    # (nt_h_ext,) minimizer iterations
     problem.min_torque  # (nt_h_ext,) final largest relative torque

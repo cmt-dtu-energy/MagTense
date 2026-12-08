@@ -241,6 +241,74 @@ include "mkl_dfti.f90"
         integer,dimension(:),allocatable :: phase_id        !> Material index of each cell, 1..n_phase
         integer,dimension(:,:,:),allocatable :: phase_map   !> phase_id mapped onto a uniform grid
         real(DP),dimension(:,:),allocatable :: A_int        !> Interface exchange per pair of phases [J/m]
+
+        !> Dzyaloshinskii-Moriya interaction (DMI). Interfacial: energy density
+        !> dmi_D [ (m.n) div m - (m.grad)(m.n) ] with n the interface normal dmi_n (the convention of
+        !> mumax3 for n = z). Bulk: energy density dmi_D_bulk m . curl m. Both can be set, and both
+        !> are given for all cells (size 1) or per cell (size ntot); every cell then carries the DMI
+        !> energy of its own constant, as it carries the exchange energy of its own A0. Built from the cell gradient of the SUSHI-g exchange operator
+        !> (ExchangeSushi), so it needs exch_method = MicroMagExchMethodSushi on an unstructured grid;
+        !> on a uniform grid the 7-point Laplacian is that operator and the DMI is always available.
+        !> The field is added to the exchange field HjX/HjY/HjZ; the energy is returned on its own,
+        !> as the fifth term of E_out.
+        real(DP),dimension(:),allocatable :: dmi_D          !> Interfacial DMI constant [J/m^2], size 1 or ntot; not allocated or all 0 disables the term
+        real(DP),dimension(:),allocatable :: dmi_D_bulk     !> Bulk DMI constant [J/m^2], size 1 or ntot; not allocated or all 0 disables the term
+        real(DP),dimension(3) :: dmi_n = [0.0_DP, 0.0_DP, 1.0_DP]   !> Interface normal of the interfacial DMI (normalised when used)
+        logical :: useDMI = .false.                         !> Not an input: set when the DMI operator A_dmi has been built
+        type(sparse_matrix_t) :: A_dmi                      !> DMI operator, 3 ntot x 3 ntot, acting on [mx; my; mz]; mu0 Ms H = A_dmi m
+        real(DP),dimension(:),allocatable :: Dfact          !> 1 / (mu0 Ms) per cell, the prefactor of the DMI field
+
+        !> Spin-orbit torque (SOT) from a charge current in an adjacent heavy metal, as an
+        !> effective field added to the total field (see addSOTField in the solver):
+        !>   H_SOT = H_D ( m x sigma ) + xi H_D sigma,   H_D = hbar theta_SH |J| / ( 2 e mu0 Ms t_F ),
+        !> sigma = n x J / |J| with n pointing from the heavy metal into the ferromagnet. The first
+        !> term is the damping-like torque, which turns m towards sigma for theta_SH > 0, the
+        !> second the field-like one. J is the current density in the heavy metal next to each
+        !> cell, not a current in the cell; cells with J = 0 feel no torque. The field is not the
+        !> gradient of an energy: it is not part of the energies returned and the energy
+        !> minimizer cannot be used with it.
+        real(DP),dimension(:,:),allocatable :: sot_J        !> Current density per cell [A/m^2], (ntot,3); not allocated or all 0 disables the term
+        real(DP) :: sot_theta = 0.0_DP                      !> Spin Hall angle theta_SH; 0 disables the term
+        real(DP) :: sot_xi = 0.0_DP                         !> Field-like torque as a fraction of the damping-like one
+        real(DP) :: sot_tF = 0.0_DP                         !> Thickness of the ferromagnetic layer the torque is spread over [m]
+        real(DP),dimension(3) :: sot_n = [0.0_DP, 0.0_DP, 1.0_DP]   !> Normal from the heavy metal into the ferromagnet (normalised when used)
+        real(DP),dimension(:,:),allocatable :: sot_profile  !> (nt,2): time [s] and factor on J, interpolated by the dynamic solver; one row or not allocated: factor 1
+        real(DP),dimension(:,:),allocatable :: sot_sigma    !> Optional polarisation per cell, (ntot,3): if any entry is nonzero, sigma = sot_sigma/|sot_sigma| and |J| replace sot_n x J
+        logical :: useSOT = .false.                         !> Not an input: set when the SOT field is active
+        real(DP),dimension(:,:),allocatable :: sot_S        !> Not an input: H_D sigma per cell [A/m], (ntot,3)
+
+        !> Spin-transfer torque of a current flowing in the ferromagnet itself (Zhang and Li):
+        !> in the Gilbert form of the equation of motion the two terms
+        !>   -( u . grad ) m + beta m x ( u . grad ) m,   u = -P mu_B J / ( e Ms ( 1 + beta^2 ) ),
+        !> with e > 0, so that u is along the electron flow. They enter as the effective field
+        !>   H_STT = -1/gamma0 [ m x ( u . grad ) m + beta ( u . grad ) m ]
+        !> (see addSTTField in the solver), with the cell gradient of the SUSHI-g operator. Like
+        !> the spin-orbit torque it is not the gradient of an energy.
+        real(DP),dimension(:,:),allocatable :: stt_J        !> Current density in each cell [A/m^2], (ntot,3); not allocated or all 0 disables the term
+        real(DP) :: stt_P = 0.0_DP                          !> Spin polarization of the current; 0 disables the term
+        real(DP) :: stt_beta = 0.0_DP                       !> Non-adiabaticity beta
+        real(DP),dimension(:,:),allocatable :: stt_profile  !> (nt,2): time [s] and factor on J, interpolated by the dynamic solver; one row or not allocated: factor 1
+        logical :: useSTT = .false.                         !> Not an input: set when the operator A_stt has been built
+        type(sparse_matrix_t) :: A_stt                      !> Not an input: ( u . grad ) per cell [1/s], ntot x ntot, acting on each component of m
+
+        !> Slonczewski spin-transfer torque of a current flowing through the layers of a spin
+        !> valve or tunnel junction, from a fixed layer magnetized along p into the free layer,
+        !> as the effective field (see addSloncField in the solver)
+        !>   H_SL = b_J [ eps ( m x p ) + eps' p ],   b_J = hbar J / ( e mu0 Ms d ),
+        !>   eps = P Lambda^2 / ( ( Lambda^2 + 1 ) + ( Lambda^2 - 1 ) m . p ).
+        !> J > 0 (electrons flowing from the fixed layer into the free layer) turns m towards p.
+        !> The same torque as mumax3's (J_z > 0 with the fixed layer on top). Not the gradient of
+        !> an energy.
+        real(DP),dimension(:),allocatable :: slonc_J        !> Current density through each cell [A/m^2], (ntot); not allocated or all 0 disables the term
+        real(DP),dimension(:,:),allocatable :: slonc_fixed  !> Fixed-layer magnetization direction per cell, (ntot,3) (normalised when used)
+        real(DP) :: slonc_P = 0.0_DP                        !> Spin polarization P; 0 disables the term
+        real(DP) :: slonc_lambda = 1.0_DP                   !> Slonczewski asymmetry parameter Lambda (> 0)
+        real(DP) :: slonc_epsp = 0.0_DP                !> Secondary (field-like) spin-torque parameter eps'
+        real(DP) :: slonc_d = 0.0_DP                        !> Free layer thickness d [m]
+        real(DP),dimension(:,:),allocatable :: slonc_prof  !> (nt,2): time [s] and factor on J, interpolated by the dynamic solver; one row or not allocated: factor 1
+        logical :: useSlonc = .false.                       !> Not an input: set when the Slonczewski field is active
+        real(DP),dimension(:),allocatable :: slonc_b        !> Not an input: b_J per cell [A/m]
+        real(DP),dimension(:,:),allocatable :: slonc_pu     !> Not an input: unit fixed-layer direction per cell, (ntot,3)
         
         type(DFTI_DESCRIPTOR), POINTER :: desc_hndl_FFT_M_H => null()      !> Handle for the FFT MKL stuff
 
@@ -309,10 +377,10 @@ include "mkl_dfti.f90"
         real(DP),dimension(:,:),allocatable :: pts          !> n,3 array with the points (x,y,z) of the centers of the tiles
 
         !> Energies and relaxation diagnostics. The last index of E_out is the term:
-        !> 1 exchange, 2 external (Zeeman), 3 demagnetization, 4 anisotropy, all in J.
+        !> 1 exchange, 2 external (Zeeman), 3 demagnetization, 4 anisotropy, 5 DMI, all in J.
         !> E_out is filled at every output time when useReturnHall is set and otherwise
         !> only at the last output time (the remaining entries stay zero).
-        real(DP),dimension(:,:,:),allocatable :: E_out      !> Energies (nt,nt_Hext,4) [J]
+        real(DP),dimension(:,:,:),allocatable :: E_out      !> Energies (nt,nt_Hext,5) [J]
         integer,dimension(:),allocatable :: n_feval         !> Effective-field evaluations spent relaxing at each applied field (nt_Hext)
         integer,dimension(:),allocatable :: min_iter        !> Minimizer iterations at each applied field (nt_Hext), 0 for the LL solver
         real(DP),dimension(:),allocatable :: min_torque     !> Final max_i |m_i x H_i| / max(Ms) at each applied field (nt_Hext)

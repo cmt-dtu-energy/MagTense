@@ -50,11 +50,14 @@ the constructor is expanded on assignment.
    * - ``alpha``
      - ``alpha``
      - m/(A s)
-     - Damping constant of the Landau-Lifshitz equation.
+     - Damping constant of the Landau-Lifshitz equation, see
+       :ref:`Gilbert damping and the Landau-Lifshitz parameters`.
    * - ``gamma``
      - ``gamma``
      - m/(A s)
-     - Precession constant. Set to zero to remove precession.
+     - Precession constant of the Landau-Lifshitz equation, not the
+       gyromagnetic ratio itself unless the damping is small. Set to zero to
+       remove precession.
    * - ``temperature``
      - ``T``
      - K

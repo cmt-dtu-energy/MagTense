@@ -23,7 +23,7 @@
     <link rel="index" title="Index" href="genindex.html" />
     <link rel="search" title="Search" href="search.html" />
     <link rel="next" title="Solvers and time integration" href="micromag_solvers.html" />
-    <link rel="prev" title="Exchange interaction" href="micromag_exchange.html" /> 
+    <link rel="prev" title="Dzyaloshinskii-Moriya interaction" href="micromag_dmi.html" /> 
 </head>
 
 <body class="wy-body-for-nav"> 
@@ -55,6 +55,7 @@
 <li class="toctree-l2"><a class="reference internal" href="micromag_grid.html">Grids and meshes</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_material.html">Material parameters</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_exchange.html">Exchange interaction</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_dmi.html">Dzyaloshinskii-Moriya interaction</a></li>
 <li class="toctree-l2 current"><a class="current reference internal" href="#">Demagnetization field</a><ul>
 <li class="toctree-l3"><a class="reference internal" href="#switching-the-demagnetization-off">Switching the demagnetization off</a></li>
 <li class="toctree-l3"><a class="reference internal" href="#cell-averaged-versus-point-evaluated-tensor">Cell-averaged versus point-evaluated tensor</a></li>
@@ -67,6 +68,8 @@
 <li class="toctree-l2"><a class="reference internal" href="micromag_solvers.html">Solvers and time integration</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_pbc.html">Periodic boundaries and macrogeometry</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_thermal.html">Thermal fluctuations</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_sot.html">Spin-orbit torque</a></li>
+<li class="toctree-l2"><a class="reference internal" href="micromag_stt.html">Spin-transfer torque</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_output.html">Micromagnetic output</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_parameters.html">Micromagnetic parameter reference</a></li>
 <li class="toctree-l2"><a class="reference internal" href="micromag_examples.html">Micromagnetic examples and validation</a></li>
@@ -230,8 +233,8 @@ interface checks for <code class="docutils literal notranslate"><span class="pre
 note, when no GPU is present. In Matlab, <code class="docutils literal notranslate"><span class="pre">setUseCuda</span></code> also picks the
 matching MEX-file.</p></li>
 <li><p>The <strong>Fast Multipole Method</strong> replaces the dense tensor by an <span class="math notranslate nohighlight">\(O(N)\)</span>
-evaluation and is described in <a class="reference internal" href="demag_fmm.html#demag-field-fmm"><span class="std std-ref">Demag field - FMM</span></a>. It is selected
-with <code class="docutils literal notranslate"><span class="pre">use_fmm</span></code> in a build with <code class="docutils literal notranslate"><span class="pre">USE_FMM3D=1</span></code>.</p></li>
+evaluation and is described in <a class="reference internal" href="demag_fmm.html#demag-field-fmm"><span class="std std-ref">Demag field - FMM</span></a>. It is off by
+default and requires a build with <code class="docutils literal notranslate"><span class="pre">USE_CDFMM=1</span></code>.</p></li>
 </ul>
 </section>
 </section>
@@ -240,7 +243,7 @@ with <code class="docutils literal notranslate"><span class="pre">use_fmm</span>
            </div>
           </div>
           <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
-        <a href="micromag_exchange.html" class="btn btn-neutral float-left" title="Exchange interaction" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="micromag_dmi.html" class="btn btn-neutral float-left" title="Dzyaloshinskii-Moriya interaction" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
         <a href="micromag_solvers.html" class="btn btn-neutral float-right" title="Solvers and time integration" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
     </div>
 

@@ -1,0 +1,17 @@
+SetGridSize(1, 1, 1)
+SetCellSize(5e-9, 5e-9, 2e-9)
+Msat = 8e5
+Aex = 0
+alpha = 0.1
+EnableDemag = false
+Pol = 0.4
+Lambda = 2.0
+EpsilonPrime = 0.0
+FreeLayerThickness = 2e-9
+FixedLayer = vector(0, 0, 1)
+J = vector(0, 0, 1e11)
+m = uniform(0.5717422769877475, 0.17686061170665618, -0.8011436155469337)
+TableAdd(m)
+FixDt = 1e-13
+tableautosave(1e-10)
+run(3e-9)

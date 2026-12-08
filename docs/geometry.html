@@ -60,6 +60,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#tetrahedron">Tetrahedron</a></li>
 <li class="toctree-l4"><a class="reference internal" href="#sphere">Sphere</a></li>
 <li class="toctree-l4"><a class="reference internal" href="#spheroid">Spheroid</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#cone">Cone</a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="magnetization.html">Magnetization</a></li>
@@ -127,6 +128,7 @@ For each tile an individual local coordinate system is created.</p>
 <li><p>7 = spheroid</p></li>
 <li><p>8 = avgPrism, i.e. a prism whose demagnetization tensor is averaged over the
 volume of the receiving tile rather than evaluated at its centre</p></li>
+<li><p>9 = cone</p></li>
 <li><p>101 = planar coil</p></li>
 <li><p>102 = uniform applied field, a field source that adds the same field
 everywhere, see <a class="reference internal" href="calculations.html#applied-field"><span class="std std-ref">Applied field</span></a>.</p></li>
@@ -297,6 +299,36 @@ corresponding rotation angles in the local coordinate system.</p>
 <p>Examples of how to compute the magnetic field from such a tile, compared with a
 FEM simulation, are given in <a class="reference external" href="https://github.com/cmt-dtu-energy/MagTense/tree/master/matlab/examples/Magnetostatics/Validation_field_spheroid">Matlab</a>
 and <a class="reference external" href="https://github.com/cmt-dtu-energy/MagTense/blob/master/python/examples/magnetostatics/Validation_field_spheroid/validation_spheroid.py">python</a>.</p>
+</section>
+<section id="cone">
+<h2>Cone<a class="headerlink" href="#cone" title="Link to this heading"></a></h2>
+<figure class="align-default" id="id9">
+<a class="reference internal image-reference" href="_images/cone.png"><img alt="Cone" src="_images/cone.png" style="width: 400px;" />
+</a>
+<figcaption>
+<p><span class="caption-text">A right circular cone that stands on its base is defined by its base
+radius <span class="math notranslate nohighlight">\(a\)</span> and its height <span class="math notranslate nohighlight">\(c\)</span>.
+The centre of the base is at <span class="math notranslate nohighlight">\((x_{off}, y_{off}, z_{off})\)</span> in the
+global coordinate system, and the apex lies at the distance <span class="math notranslate nohighlight">\(c\)</span> from
+it along the local z-axis.</span><a class="headerlink" href="#id9" title="Link to this image"></a></p>
+</figcaption>
+</figure>
+<p>The second entry of the tile size, <span class="math notranslate nohighlight">\(b\)</span>, is reserved for the top radius of a
+truncated cone and must be zero. The rotation angles turn the cone about the
+centre of its base, so a cone with its apex pointing in the negative z-direction
+has the rotation angles <span class="math notranslate nohighlight">\((\pi, 0, 0)\)</span>.</p>
+<p>The field is evaluated with the closed-form demagnetization tensor of a
+homogeneously magnetized cone (R. Bjørk, “The magnetic field of a homogeneously
+magnetized cone”), which holds at every point inside and outside the cone,
+including the axis. Its elements are elementary functions and complete elliptic
+integrals, apart from one function that is found by a one-dimensional numerical
+integration. On the rim of the base and at the apex the field diverges
+logarithmically, and a large but finite value is returned there. On the surface
+of the cone, where the field is discontinuous, the value is the limit from
+outside.</p>
+<p>An example of how to compute the magnetic field from such a tile, compared with a
+FEM simulation, is given in <a class="reference external" href="https://github.com/cmt-dtu-energy/MagTense/tree/master/matlab/examples/Magnetostatics/Validation_field_cone">Matlab</a>
+and <a class="reference external" href="https://github.com/cmt-dtu-energy/MagTense/blob/master/python/examples/magnetostatics/Validation_field_cone/validation_cone.py">python</a>.</p>
 <section id="averaged-prism">
 <h3>Averaged Prism<a class="headerlink" href="#averaged-prism" title="Link to this heading"></a></h3>
 <p>A prism (tile type 8) for which the field is averaged over a rectangular

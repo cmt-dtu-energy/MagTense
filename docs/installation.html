@@ -137,8 +137,8 @@ used</p></li>
 <a class="reference external" href="https://github.com/cmt-dtu-energy/MagTense/releases">MEX-files</a>, which are
 provided for both Windows and Linux. Add the folder holding the MEX-files and
 the <code class="docutils literal notranslate"><span class="pre">matlab/util</span></code> folder to the Matlab path:</p>
-<div class="highlight-matlab notranslate"><div class="highlight"><pre><span></span><span class="nb">addpath</span><span class="p">(</span><span class="s">'MagTense/matlab/MEX_files'</span><span class="p">);</span>
-<span class="nb">addpath</span><span class="p">(</span><span class="s">'MagTense/matlab/util'</span><span class="p">);</span>
+<div class="highlight-matlab notranslate"><div class="highlight"><pre><span></span><span class="nb">addpath</span><span class="p">(</span><span class="s">&#39;MagTense/matlab/MEX_files&#39;</span><span class="p">);</span>
+<span class="nb">addpath</span><span class="p">(</span><span class="s">&#39;MagTense/matlab/util&#39;</span><span class="p">);</span>
 </pre></div>
 </div>
 <p>The MEX-files are</p>
@@ -200,8 +200,8 @@ optional components are selected with make flags:</p>
 <td><p>The CVODE time integrator from SUNDIALS, see
 <a class="reference internal" href="micromag_solvers.html#ode-solver-settings"><span class="std std-ref">ODE solver settings</span></a>.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">USE_FMM3D=1</span></code></p></td>
-<td><p>The FMM demagnetization path, see <a class="reference internal" href="demag_fmm.html#demag-field-fmm"><span class="std std-ref">Demag field - FMM</span></a>.</p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">USE_CDFMM=1</span></code></p></td>
+<td><p>The dip-fmm demagnetization path, see <a class="reference internal" href="demag_fmm.html#demag-field-fmm"><span class="std std-ref">Demag field - FMM</span></a>.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">USE_MATLAB=1</span></code></p></td>
 <td><p>Compile the Fortran objects needed by the Matlab MEX-files.</p></td>
@@ -211,7 +211,7 @@ optional components are selected with make flags:</p>
 <p>A typical Linux build of the Python module with everything enabled is</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>conda<span class="w"> </span>env<span class="w"> </span>create<span class="w"> </span>-n<span class="w"> </span>magtense-env<span class="w"> </span>-f<span class="w"> </span>python/.build/env-313-linux.yml
 conda<span class="w"> </span>activate<span class="w"> </span>magtense-env
-make<span class="w"> </span>python<span class="w"> </span><span class="nv">USE_CUDA</span><span class="o">=</span><span class="m">1</span><span class="w"> </span><span class="nv">USE_CVODE</span><span class="o">=</span><span class="m">1</span><span class="w"> </span><span class="nv">USE_MATLAB</span><span class="o">=</span><span class="m">0</span><span class="w"> </span><span class="nv">USE_FMM3D</span><span class="o">=</span><span class="m">0</span>
+make<span class="w"> </span>python<span class="w"> </span><span class="nv">USE_CUDA</span><span class="o">=</span><span class="m">1</span><span class="w"> </span><span class="nv">USE_CVODE</span><span class="o">=</span><span class="m">1</span><span class="w"> </span><span class="nv">USE_MATLAB</span><span class="o">=</span><span class="m">0</span>
 python<span class="w"> </span>-m<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span>-e<span class="w"> </span>./python
 </pre></div>
 </div>
@@ -232,7 +232,7 @@ commit.</p></li>
 produced from Matlab itself with
 <a class="reference external" href="https://github.com/cmt-dtu-energy/MagTense/blob/master/matlab/buildMagTenseMEX.m">buildMagTenseMEX.m</a>:</p>
 <div class="highlight-matlab notranslate"><div class="highlight"><pre><span></span><span class="nb">mex</span><span class="w"> </span><span class="o">-</span><span class="nb">setup</span><span class="w"> </span><span class="n">FORTRAN</span>
-<span class="n">buildMagTenseMEX</span><span class="p">(</span><span class="s">'USE_RELEASE'</span><span class="p">,</span><span class="w"> </span><span class="nb">true</span><span class="p">,</span><span class="w"> </span><span class="s">'USE_CUDA'</span><span class="p">,</span><span class="w"> </span><span class="nb">true</span><span class="p">,</span><span class="w"> </span><span class="s">'USE_CVODE'</span><span class="p">,</span><span class="w"> </span><span class="nb">false</span><span class="p">)</span>
+<span class="n">buildMagTenseMEX</span><span class="p">(</span><span class="s">&#39;USE_RELEASE&#39;</span><span class="p">,</span><span class="w"> </span><span class="nb">true</span><span class="p">,</span><span class="w"> </span><span class="s">&#39;USE_CUDA&#39;</span><span class="p">,</span><span class="w"> </span><span class="nb">true</span><span class="p">,</span><span class="w"> </span><span class="s">&#39;USE_CVODE&#39;</span><span class="p">,</span><span class="w"> </span><span class="nb">false</span><span class="p">)</span>
 </pre></div>
 </div>
 </section>

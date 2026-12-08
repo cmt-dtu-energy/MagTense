@@ -1,0 +1,3 @@
+% Skyrmion radius (m_z = 0) in the disk of radius 50 nm, interfacial DMI, from Cortes-Ortuno et al.,
+% New J. Phys. 20, 113015 (2018). Columns: r_sk [m] of the theory, of OOMMF and Fidimag, of mumax3.
+2.203e-08	2.187e-08	2.21e-08

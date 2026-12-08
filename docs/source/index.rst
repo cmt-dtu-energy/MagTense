@@ -11,7 +11,8 @@ pieces, tetrahedra, spheres and spheroids.
 The micromagnetic framework solves the Landau-Lifshitz equation using that same
 analytical demagnetization tensor. It supports uniform, unstructured-prism and
 tetrahedral meshes, spatially varying material parameters, general
-magnetocrystalline anisotropy, thermal fluctuations, periodic boundary
+magnetocrystalline anisotropy, the interfacial and bulk Dzyaloshinskii-Moriya
+interaction, spin-orbit and spin-transfer torque, thermal fluctuations, periodic boundary
 conditions, an energy minimizer for quasi-static problems and adaptive
 hysteresis calculations.
 
