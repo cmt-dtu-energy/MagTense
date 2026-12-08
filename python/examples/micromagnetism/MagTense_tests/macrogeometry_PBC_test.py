@@ -54,7 +54,11 @@ plt.rcParams['text.latex.preamble'] = r'\usepackage{physics}'
 #%% Settings
 
 # Distance between neighbouring domain copies in macrogeometry
-A_crit = 1.18369410e-07 # Critical point where the torque is zero at all theta (constant theta)
+# Critical point where the torque is zero at all theta (constant theta). This is the exact value for
+# the simulated system (tensor evaluated at the cell centres, n_copies = 1000), found from a direct sum
+# of the prism tensor over all copies. The analytical prefactor below treats the copies in the
+# far-field approximation, and its root, 1.18369410e-07, is 0.1 % higher.
+A_crit = 1.18246149e-07
 A_wide = 2e-7       # Should go towards theta = π/2 (increasing theta)
 A_narrow = 0.7e-7   # Should go towards theta = 0 (decreasing theta)
 
@@ -162,7 +166,7 @@ def prefactor(q, K, M):
 
     return 2*mu0 * M**2/np.pi * (fPair + q**2 * fSelf + q**2 * fInter + fAni)
 
-# # A_crit found by:
+# # The far-field root 1.18369410e-07 of the prefactor is found by:
 # f = lambda A : np.abs(prefactor(a/(2*A), K, Ms))
 # from scipy.optimize import minimize_scalar
 # minimize_scalar(f, bracket=[1.18e-7, 1.185e-7, 1.19e-7], tol=1e-20, method='bounded', bounds=[1.18e-7, 1.19e-7])

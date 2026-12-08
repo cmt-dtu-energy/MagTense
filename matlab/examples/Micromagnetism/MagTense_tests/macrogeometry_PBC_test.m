@@ -43,7 +43,11 @@ addpath('../../../util');
 %% Settings
 
 % Distance between neighbouring domain copies in the macrogeometry
-A_crit = 1.18369410e-07;    % Critical point where the torque is zero at all theta
+% Critical point where the torque is zero at all theta. This is the exact value for the simulated
+% system (tensor evaluated at the cell centres, n_copies = 1000), found from a direct sum of the
+% prism tensor over all copies. The analytical prefactor below treats the copies in the far-field
+% approximation, and its root, 1.18369410e-07, is 0.1 % higher.
+A_crit = 1.18246149e-07;
 A_wide = 2e-7;              % Should go towards theta = pi/2 (increasing theta)
 A_narrow = 0.7e-7;          % Should go towards theta = 0 (decreasing theta)
 
