@@ -87,7 +87,7 @@ function [elapsedTime_part1,elapsedTime_part2,problem_ini,solution_ini,problem_d
 
 arguments
     mumag_field (1,1) {mustBeInteger}                = 1            %--- Use either field 1 or field 2 from the mumag example
-    resolution (1,3) {mustBeInteger}                = [36,9,1];     %--- [nx,ny,nz] of the uniform grid (ignored for the unstructured mesh)
+    resolution (1,3) {mustBeInteger}                = [80,30,1];     %--- [nx,ny,nz] of the uniform grid (ignored for the unstructured mesh)
     options.mesh_type {mustBeMember(options.mesh_type,{'uniform','unstructuredPrisms'})} = 'uniform' %--- The type of mesh to run on
     options.mesh_file (1,:) char                    = '../../../../documentation/examples_mumag_validation/Validation_standard_problem_4/Std_prob_4_unstructured_mesh_grains_6_res_80_20_ref_2.txt' %--- The unstructured Cartesian mesh
     % options.mesh_file (1,:) char                    = '../../../../documentation/examples_mumag_validation/Validation_standard_problem_4/Std_prob_4_unstructured_mesh_grains_6_res_100_25_ref_3.txt' %--- The finer unstructured Cartesian mesh
