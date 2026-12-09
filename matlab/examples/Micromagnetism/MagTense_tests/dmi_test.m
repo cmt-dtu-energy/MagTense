@@ -43,7 +43,7 @@ function checks = dmi_test(options)
 % passes when value < limit, or when value > limit for the ones made with below = false.
 
 arguments
-    options.ShowTheResult {mustBeNumericOrLogical} = false; %#ok<INUSA>
+    options.ShowTheResult {mustBeNumericOrLogical} = false;
     options.use_CUDA {mustBeNumericOrLogical} = false;
 end
 
@@ -244,7 +244,13 @@ for s = 1:size(strips, 1)
 end
 
 %% GPU: the field of the CPU
-if options.use_CUDA
+% The CPU reference needs the NoCUDA MEX as well as the CUDA one. A build with only the CUDA MEX,
+% as on the CI runner, skips these checks.
+haveCPU = exist('MagTenseLandauLifshitzSolverNoCUDA_mex', 'file') == 3;
+if options.use_CUDA && ~haveCPU
+    fprintf('GPU checks skipped: MagTenseLandauLifshitzSolverNoCUDA_mex is not on the path\n');
+end
+if options.use_CUDA && haveCPU
     gpu = {'jittered tetrahedra', kuhn_box(12, 6, 2, Lx, Ly, 6e-9, 0.2); 'uniform grid', gu};
     for k = 1:2
         g = gpu{k, 2};

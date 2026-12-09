@@ -58,8 +58,12 @@ A_tiny = 1e-30;                 % Small enough to make no difference, large enou
 % The exchange field and operator have to vanish exactly, so these are only guards against round-off
 field_tol = 1e-12;              % Largest |H_exc| / Ms
 operator_tol = 1e-12;           % Largest |entry| of the exchange operator, which is dimensionless
-% The A0 = 0 and A0 = A_tiny runs differ by an exchange field of order A_tiny/(mu0 Ms a^2) ~ 1e-14 A/m
-limit_tol = 1e-9;               % Largest difference of a moment, in units where |m| = 1
+% The A0 = 0 and A0 = A_tiny runs differ by an exchange field of order A_tiny/(mu0 Ms a^2) ~ 1e-14 A/m,
+% which only changes the last bits of the total field. The adaptive time stepper (relative tolerance
+% 1e-4) can amplify that into a different step sequence: the tetrahedral mesh gives 3e-14 on one
+% machine and 4e-9 on the GitHub runner. The run at A_real differs by about 1, so 1e-6 still tells
+% the two apart by six orders of magnitude.
+limit_tol = 1e-6;               % Largest difference of a moment, in units where |m| = 1
 macrospin_tol = 1e-12;          % Same, for the single cell, where the two runs are identical
 
 grids = {'uniform', 'unstructuredPrisms', 'tetrahedron'};
