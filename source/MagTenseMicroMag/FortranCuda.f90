@@ -6,7 +6,7 @@
 module FortranCuda
 
 use MicroMagParameters
-use DemagConvolution, only : DemagConvolutionPlan
+use DemagConvolution, only : DemagConvolutionPlan, demagConvolutionKernelComponent
 use, intrinsic :: iso_c_binding, only : c_int, c_ptr, c_null_ptr, c_associated
 
 implicit none
@@ -349,50 +349,50 @@ implicit none
 
 
     !> Moves the FFT demag convolution of a plan to the GPU, for cudaDemagConvApply.
-    !> The transformed kernel of the plan is purely real, because every tensor component is even
-    !> or odd along each axis. Its real part is uploaded in single precision on the half spectrum
-    !> that the real-to-complex transform of the GPU works on, one component at a time, with the
-    !> 1/(L1*L2*L3) of the unnormalized transforms folded in.
-    !> @param[in] plan the convolution plan from initDemagConvolution
+    !> The kernel is built here one component at a time (demagConvolutionKernelComponent), so that
+    !> the host holds a single transformed component instead of all six. The transformed kernel is
+    !> purely real, because every tensor component is even or odd along each axis. Its real part is
+    !> uploaded in single precision on the half spectrum that the real-to-complex transform of the
+    !> GPU works on, with the 1/(L1*L2*L3) of the unnormalized transforms folded in.
+    !> @param[inout] plan the convolution plan from initDemagConvolution, without its kernel
     !> @param[in] Ms the saturation magnetization of every cell
     !> @param[out] status 0: on the GPU, 1: disabled by MAGTENSE_DEMAGCONV_GPU=0, <0: failed (the CPU is used)
     !> @param[out] bytes the GPU memory held by the convolution
     !> @param[out] imagRatio the largest imaginary part of the transformed kernel relative to its
-    !> largest real part. It is round-off of the tensor at large cell offsets, where the Newell
-    !> formula cancels, and so a measure of the error of the kernel; the CPU version has the same.
-    !> A value above 1e-3 can only be a kernel without the expected symmetry and gives status -3.
+    !> largest real part. The kernel is mirrored exactly, so this is round-off of the FFT; a value
+    !> above 1e-3 can only be a kernel without the expected symmetry and gives status -3.
     subroutine cudaDemagConvInit( plan, Ms, status, bytes, imagRatio )
     use, intrinsic :: iso_c_binding, only : c_float
-    type(DemagConvolutionPlan),intent(in) :: plan
+    type(DemagConvolutionPlan),intent(inout) :: plan
     real(DP),dimension(:),intent(in) :: Ms
     integer,intent(out) :: status
     real(DP),intent(out) :: bytes, imagRatio
 
     integer(c_int),dimension(3) :: Lc
     real(c_float),dimension(:),allocatable :: Khalf
+    complex(DP),dimension(:),allocatable :: K
+    integer :: comp
     real(DP) :: scale, maxRe, maxIm
     real(DP),parameter :: imagTol = 1.0e-3_DP   !> Largest imaginary part accepted, relative to the largest real part
 
     bytes = 0
     imagRatio = 0
-    if ( size(Ms) .ne. product(plan%n) .or. .not. allocated(plan%Kxx) ) then
+    if ( size(Ms) .ne. product(plan%n) .or. .not. associated(plan%fft) ) then
         status = -2
         return
     endif
     status = cu_demagconv_init( plan%n, plan%L, real( Ms, c_float ), Lc, bytes )
     if ( status .ne. 0 ) return
 
-    allocate( Khalf(product(Lc)) )
+    allocate( Khalf(product(Lc)), K(product(plan%L)) )
     scale = 1.0_DP / product( real( plan%L, DP ) )
     maxRe = 0
     maxIm = 0
-    call upload( plan%Kxx, 1 )
-    call upload( plan%Kxy, 2 )
-    call upload( plan%Kxz, 3 )
-    call upload( plan%Kyy, 4 )
-    call upload( plan%Kyz, 5 )
-    call upload( plan%Kzz, 6 )
-    deallocate( Khalf )
+    do comp = 1, 6
+        call demagConvolutionKernelComponent( plan, comp, K )
+        call upload( K, comp )
+    end do
+    deallocate( Khalf, K )
 
     !A large imaginary part means the kernel does not have the symmetry the GPU version relies on
     if ( maxRe .gt. 0 ) imagRatio = maxIm / maxRe

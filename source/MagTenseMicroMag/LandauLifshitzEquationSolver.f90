@@ -68,7 +68,7 @@
     real(DP),dimension(3) :: gb_abort_ref = 0.0_DP
     logical :: gb_exch_gpu = .false.                            !>The exchange field is computed on the GPU (see initExchangeGpu)
     logical :: gb_dmi_gpu = .false.                             !>The DMI field is added on the GPU with the exchange field
-    logical :: gb_demag_gpu = .false.                           !>The FFT demag convolution is computed on the GPU (see initDemagConvGpu)
+    logical :: gb_demag_gpu = .false.                           !>The FFT demag convolution is computed on the GPU (see initDemagConvKernel)
     integer,parameter :: par_grain = 16384                      !>Cells per task of the taskloops over the cells (see computeHeff)
     real(DP),dimension(:),allocatable :: gb_exch_diag           !>Diagonal of the exchange operator A_exch, read once for the minimizer's preconditioner
     !>The Zhang-Li operator A_stt as 1-based CSR (row pointers, columns, values), for the fused
@@ -221,7 +221,7 @@
 #if USE_CUDA
             !Initialize the Cuda arrays and load the demag tensors into the GPU memory
             if ( gb_problem%demag_approximation .eq. DemagApproximationConvolution ) then
-                !The FFT convolution has no matrices; its kernel went to the GPU in initDemagConvGpu
+                !The FFT convolution has no matrices; its kernel went to the GPU in initDemagConvKernel
                 continue
             elseif ( ( gb_problem%demag_approximation .eq. DemagApproximationThreshold ) .or. ( gb_problem%demag_approximation .eq. DemagApproximationThresholdFraction ) ) then
                 !If the matrices are sparse
@@ -2453,14 +2453,16 @@
 
     !>-----------------------------------------
     !> @brief
-    !> Moves the FFT demag convolution (DemagApproximationConvolution) to the GPU when useCuda is on:
-    !> the transformed kernel that initDemagConvolution has just built in gb_demagConv is uploaded,
-    !> and the field is from then on computed by cudaDemagConvApply in updateDemagfield.
-    !> The CPU stays in use when MagTense is built without CUDA, when useCuda is off, when
-    !> MAGTENSE_DEMAGCONV_GPU=0 is set and when the GPU initialization fails (e.g. out of memory).
+    !> Builds the kernel of the FFT demag convolution (DemagApproximationConvolution) for the plan
+    !> that initDemagConvolution has set up without it in gb_demagConv. With useCuda on, the kernel
+    !> goes to the GPU one component at a time and the field is from then on computed by
+    !> cudaDemagConvApply in updateDemagfield; the host then never holds more than one transformed
+    !> component. The CPU version, with all six components on the host, is built when MagTense is
+    !> built without CUDA, when useCuda is off, when MAGTENSE_DEMAGCONV_GPU=0 is set and when the
+    !> GPU initialization fails (e.g. out of memory).
     !> @param[in] problem the struct containing the problem
     !>-----------------------------------------
-    subroutine initDemagConvGpu( problem )
+    subroutine initDemagConvKernel( problem )
     type(MicroMagProblem),intent(in) :: problem
     integer :: status
     real(DP) :: bytes, imagRatio
@@ -2468,30 +2470,31 @@
 
     gb_demag_gpu = .false.
 #if USE_CUDA
-    if ( problem%useCuda .ne. useCudaTrue ) return
-    call cudaDemagConvInit( gb_demagConv, problem%Ms, status, bytes, imagRatio )
-    !The transformed kernel is real apart from round-off, which grows with the number of cells
-    !along an axis because the Newell tensor cancels at large offsets. Single precision is 6e-8
-    if ( imagRatio .gt. 1.0e-6_DP ) then
-        write(prog_str,'(A,ES8.1,A)') 'Demag convolution: round-off of the kernel at large cell offsets is ', imagRatio, ' (relative)'
-        call displayGUIMessage( trim(prog_str) )
+    if ( problem%useCuda .eq. useCudaTrue ) then
+        call cudaDemagConvInit( gb_demagConv, problem%Ms, status, bytes, imagRatio )
+        !The kernel is mirrored exactly, so its transform is real up to the round-off of the FFT
+        if ( imagRatio .gt. 1.0e-6_DP ) then
+            write(prog_str,'(A,ES8.1,A)') 'Demag convolution: the transformed kernel has an imaginary part of ', imagRatio, ' (relative)'
+            call displayGUIMessage( trim(prog_str) )
+        endif
+        gb_demag_gpu = ( status .eq. 0 )
+        select case ( status )
+        case ( 0 )
+            !The plan keeps only its FFT handle, which is not needed any more. Should the GPU fail
+            !later, updateDemagfield builds the CPU version from scratch.
+            call freeDemagConvolution( gb_demagConv )
+            write(prog_str,'(A,F8.1,A)') 'Demag convolution on the GPU (', bytes / 2.0_DP**20, ' MB)'
+            call displayGUIMessage( trim(prog_str) )
+        case ( 1 )
+            call displayGUIMessage( 'Demag convolution on the CPU (MAGTENSE_DEMAGCONV_GPU=0)' )
+        case default
+            write(prog_str,'(A,I3,A)') 'Demag convolution on the CPU (GPU initialization failed, status ', status, ')'
+            call displayGUIMessage( trim(prog_str) )
+        end select
     endif
-    gb_demag_gpu = ( status .eq. 0 )
-    select case ( status )
-    case ( 0 )
-        !The kernel is on the GPU now, so the copy of the CPU version is released. Should the GPU
-        !fail later, updateDemagfield builds it again.
-        call freeDemagConvolution( gb_demagConv )
-        write(prog_str,'(A,F8.1,A)') 'Demag convolution on the GPU (', bytes / 2.0_DP**20, ' MB)'
-        call displayGUIMessage( trim(prog_str) )
-    case ( 1 )
-        call displayGUIMessage( 'Demag convolution on the CPU (MAGTENSE_DEMAGCONV_GPU=0)' )
-    case default
-        write(prog_str,'(A,I3,A)') 'Demag convolution on the CPU (GPU initialization failed, status ', status, ')'
-        call displayGUIMessage( trim(prog_str) )
-    end select
 #endif
-    end subroutine initDemagConvGpu
+    if ( .not. gb_demag_gpu ) call buildDemagConvolutionKernel( gb_demagConv )
+    end subroutine initDemagConvKernel
 
     
     !>-----------------------------------------
@@ -3293,10 +3296,10 @@ end subroutine updateDemagfieldDipFmm
     !The FFT convolution keeps only the transformed tensor of every cell offset (DemagConvolution)
     !and none of the dense matrices below. Ms is applied to M in updateDemagfield instead.
     if ( problem%demag_approximation .eq. DemagApproximationConvolution ) then ! edit by Juliane, jbjbu@dtu.dk
+        !The kernel is built by initDemagConvKernel: straight onto the GPU with CUDA, on the host otherwise
         call initDemagConvolution( gb_demagConv, (/ nx, ny, nz /), &
-            (/ problem%grid%dx, problem%grid%dy, problem%grid%dz /) )
-        !With CUDA the convolution moves to the GPU
-        call initDemagConvGpu( problem )
+            (/ problem%grid%dx, problem%grid%dy, problem%grid%dz /), buildKernel=.false. )
+        call initDemagConvKernel( problem )
         call trace%end( "ComputeDemagfieldTensor", itimer=itimer, verbose=1 )
         return
     endif
