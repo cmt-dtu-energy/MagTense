@@ -92,10 +92,12 @@ implicit none
         end subroutine cu_exchange_destroy
 
         !> The FFT demag convolution on the GPU (MagTenseCudaDemagConv.cu)
-        function cu_demagconv_init( n, L, Ms, Lc, bytes ) bind(C, name="cu_demagconv_init")
+        function cu_demagconv_init( n, L, nmap, cellBox, Ms, Lc, bytes ) bind(C, name="cu_demagconv_init")
             use, intrinsic :: iso_c_binding, only: c_int, c_float, c_double
             integer(c_int) :: cu_demagconv_init
             integer(c_int),dimension(3),intent(in) :: n, L
+            integer(c_int),intent(in) :: nmap
+            integer(c_int),dimension(*),intent(in) :: cellBox
             real(c_float),dimension(*),intent(in) :: Ms
             integer(c_int),dimension(3),intent(out) :: Lc
             real(c_double),intent(out) :: bytes
@@ -354,6 +356,8 @@ implicit none
     !> purely real, because every tensor component is even or odd along each axis. Its real part is
     !> uploaded in single precision on the half spectrum that the real-to-complex transform of the
     !> GPU works on, with the 1/(L1*L2*L3) of the unnormalized transforms folded in.
+    !> For a voxelised solid (plan%cellBox allocated) the box index of every cell goes to the GPU
+    !> too, and the cells are scattered into the box and gathered from it there.
     !> @param[inout] plan the convolution plan from initDemagConvolution, without its kernel
     !> @param[in] Ms the saturation magnetization of every cell
     !> @param[out] status 0: on the GPU, 1: disabled by MAGTENSE_DEMAGCONV_GPU=0, <0: failed (the CPU is used)
@@ -369,6 +373,8 @@ implicit none
     real(DP),intent(out) :: bytes, imagRatio
 
     integer(c_int),dimension(3) :: Lc
+    integer(c_int) :: nmap
+    integer(c_int),dimension(:),allocatable :: cellBox0
     real(c_float),dimension(:),allocatable :: Khalf
     complex(DP),dimension(:),allocatable :: K
     integer :: comp
@@ -377,11 +383,22 @@ implicit none
 
     bytes = 0
     imagRatio = 0
-    if ( size(Ms) .ne. product(plan%n) .or. .not. associated(plan%fft) ) then
+    !The cells, with their box index counted from 0 for a voxelised solid
+    if ( allocated(plan%cellBox) ) then
+        nmap = size(plan%cellBox)
+        cellBox0 = plan%cellBox - 1
+    else
+        nmap = 0
+        allocate( cellBox0(1) )
+        cellBox0 = 0
+    endif
+    if ( .not. associated(plan%fft) .or. ( nmap .eq. 0 .and. size(Ms) .ne. product(plan%n) ) &
+         .or. ( nmap .gt. 0 .and. size(Ms) .ne. nmap ) ) then
         status = -2
         return
     endif
-    status = cu_demagconv_init( plan%n, plan%L, real( Ms, c_float ), Lc, bytes )
+    status = cu_demagconv_init( plan%n, plan%L, nmap, cellBox0, real( Ms, c_float ), Lc, bytes )
+    deallocate( cellBox0 )
     if ( status .ne. 0 ) return
 
     allocate( Khalf(product(Lc)), K(product(plan%L)) )

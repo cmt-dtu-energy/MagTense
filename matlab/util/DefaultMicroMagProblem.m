@@ -975,7 +975,9 @@ methods
             case 'convolution'
                 %use FFT convolution with the cell-averaged (Newell) demag tensor,
                 %from its asymptotic expansion beyond about 10 cells
-                %uniform grid only, no dense tensor, no n_macro copies. Reduces memory usage and time.
+                %uniform grid, or an unstructured prism grid that is a voxelised solid (all cells
+                %the same axis-aligned box, centres on one lattice of that cell size); no dense
+                %tensor, no n_macro copies. Reduces memory usage and time.
                 %With CUDA the convolution runs on the GPU (cuFFT, single precision).
                 obj.dem_appr = int32(6);
             otherwise

@@ -2813,8 +2813,9 @@ end subroutine updateDemagfieldDipFmm
 #endif
         endif
     elseif ( problem%demag_approximation .eq. DemagApproximationConvolution ) then ! edit by Juliane, jbjbudtu.dk
-        !FFT convolution on the uniform grid (DemagConvolution). The dense path scales the tensor
-        !columns by Ms; here the magnetization of each cell, Ms*m, is passed instead
+        !FFT convolution on the uniform grid or the lattice of a voxelised prism grid
+        !(DemagConvolution). The dense path scales the tensor columns by Ms; here the magnetization
+        !of each cell, Ms*m, is passed instead
         convOnGpu = .false.
 #if USE_CUDA
         if ( gb_demag_gpu ) then
@@ -2826,8 +2827,7 @@ end subroutine updateDemagfieldDipFmm
                 call displayGUIMessage( 'Demag convolution on the GPU failed - continuing on the CPU' )
                 call cudaDemagConvDestroy()
                 gb_demag_gpu = .false.
-                call initDemagConvolution( gb_demagConv, (/ problem%grid%nx, problem%grid%ny, problem%grid%nz /), &
-                    (/ problem%grid%dx, problem%grid%dy, problem%grid%dz /) )
+                call initDemagConvPlan( problem, .true. )
             endif
         endif
 #endif
@@ -3132,8 +3132,10 @@ end subroutine updateDemagfieldDipFmm
     !> @author Juliane Bjørn Budde, jbjbu@dtu.dk, DTU, 2026
     !> @brief
     !> Stops on settings that FFT demag convolution (DemagApproximationConvolution) does not support.
-    !> Convolution relies on the translation invariance of a uniform grid,
-    !> does not yet include the periodic copies of the macrogeometry and stores no dense demag tensor
+    !> Convolution relies on the translation invariance of a uniform grid, so it takes a uniform
+    !> grid or a grid of unstructured prisms that is a voxelised solid (equal axis-aligned cells
+    !> on one lattice, see findVoxelLattice), but no tetrahedra or graded prisms;
+    !> it does not yet include the periodic copies of the macrogeometry and stores no dense demag tensor
     !> that would be written to or read from disk.
     !> Always uses the cell-averaged (Newell, DOI: 10.1029/93JB00694) tensor, from its asymptotic
     !> expansion beyond about 10 cells (see DemagConvolution)
@@ -3141,9 +3143,26 @@ end subroutine updateDemagfieldDipFmm
     !---------------------------------------------------------------------------
     subroutine checkDemagConvolutionInput( problem )
     type(MicroMagProblem),intent(in) :: problem ! Problem data structure
+    integer :: n(3), stat
+    real(DP) :: h(3)
+    integer,allocatable,dimension(:) :: cellBox
+    character(len=80) :: why
+    character(len=100) :: prog_str
 
-    if ( problem%grid%gridType .ne. gridTypeUniform ) then 
+    if ( problem%grid%gridType .eq. gridTypeUnstructuredPrisms ) then
+        call findVoxelLattice( problem%grid%pts, problem%grid%abc, n, h, cellBox, stat, why )
+        if ( stat .ne. 0 ) then
+            call displayGUIMessage( 'MagTense: the convolution demag approximation needs a prism grid' )
+            call displayGUIMessage( 'MagTense: of equal axis-aligned cells on one lattice, but' )
+            call displayGUIMessage( 'MagTense: ' // trim(why) )
+            call abortMagTense( 'checkDemagConvolutionInput: the prisms are not on one lattice' )
+        endif
+        write(prog_str,'(A,I0,A,I0,A,I0,A,F5.3,A)') 'Demag convolution on a ', n(1), ' x ', n(2), ' x ', n(3), &
+            ' lattice (', real( size(cellBox), DP ) / ( real( n(1), DP ) * n(2) * n(3) ), ' filled)'
+        call displayGUIMessage( trim(prog_str) )
+    elseif ( problem%grid%gridType .ne. gridTypeUniform ) then
         call displayGUIMessage( 'MagTense: the convolution demag approximation needs a uniform grid' )
+        call displayGUIMessage( 'MagTense: or a prism grid of equal axis-aligned cells on one lattice' )
         call abortMagTense( 'checkDemagConvolutionInput: convolution needs a uniform grid' )
     endif
     if ( .not. all( problem%macrogrid%n_macro .eq. 0 ) ) then
@@ -3169,6 +3188,37 @@ end subroutine updateDemagfieldDipFmm
     endif
 
     end subroutine checkDemagConvolutionInput
+
+
+    !>-----------------------------------------
+    !> @brief
+    !> Sets up the plan of the FFT demag convolution (gb_demagConv) for the grid: the uniform grid
+    !> itself, or the bounding box of the lattice of a voxelised prism grid with the box index of
+    !> every cell (findVoxelLattice; checkDemagConvolutionInput has accepted the grid already)
+    !> @param[in] problem the struct containing the problem
+    !> @param[in] buildKernel build the kernel on the host now (see initDemagConvolution)
+    !>-----------------------------------------
+    subroutine initDemagConvPlan( problem, buildKernel )
+    type(MicroMagProblem),intent(in) :: problem
+    logical,intent(in) :: buildKernel
+    integer :: n(3), stat
+    real(DP) :: h(3)
+    integer,allocatable,dimension(:) :: cellBox
+    character(len=80) :: why
+
+    if ( problem%grid%gridType .eq. gridTypeUnstructuredPrisms ) then
+        call findVoxelLattice( problem%grid%pts, problem%grid%abc, n, h, cellBox, stat, why )
+        !Not reached: checkDemagConvolutionInput has stopped on such a grid. This also runs from the
+        !field loop (the GPU fallback in updateDemagfield), inside an OpenMP parallel region, where
+        !abortMagTense must not be called
+        if ( stat .ne. 0 ) error stop 'initDemagConvPlan: the prisms are not on one lattice'
+        call initDemagConvolution( gb_demagConv, n, h, buildKernel=buildKernel, cellBox=cellBox )
+    else
+        call initDemagConvolution( gb_demagConv, (/ problem%grid%nx, problem%grid%ny, problem%grid%nz /), &
+            (/ problem%grid%dx, problem%grid%dy, problem%grid%dz /), buildKernel=buildKernel )
+    endif
+
+    end subroutine initDemagConvPlan
     
     !>-----------------------------------------
     !> @author Kaspar K. Nielsen, kasparkn@gmail.com, DTU, 2019
@@ -3298,8 +3348,7 @@ end subroutine updateDemagfieldDipFmm
     !and none of the dense matrices below. Ms is applied to M in updateDemagfield instead.
     if ( problem%demag_approximation .eq. DemagApproximationConvolution ) then ! edit by Juliane, jbjbu@dtu.dk
         !The kernel is built by initDemagConvKernel: straight onto the GPU with CUDA, on the host otherwise
-        call initDemagConvolution( gb_demagConv, (/ nx, ny, nz /), &
-            (/ problem%grid%dx, problem%grid%dy, problem%grid%dz /), buildKernel=.false. )
+        call initDemagConvPlan( problem, .false. )
         call initDemagConvKernel( problem )
         call trace%end( "ComputeDemagfieldTensor", itimer=itimer, verbose=1 )
         return
