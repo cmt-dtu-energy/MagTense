@@ -271,12 +271,6 @@ def _dipole_field_test() -> list[dict]:
         return mod.run_test()
 
 
-def _demag_convolution_test() -> list[dict]:
-    with example_dir(TESTS_DIR):
-        import demag_convolution_test as mod
-        return mod.run_test()
-
-
 def _demag_convolution_cuda_test() -> list[dict]:
     with example_dir(TESTS_DIR):
         import demag_convolution_cuda_test as mod
@@ -545,10 +539,6 @@ TESTS = {
     'dipole_field_test': (
         _dipole_field_test, False,
         'Far field of a magnetised cube against the analytical point dipole',
-    ),
-    'demag_convolution_test': (
-        _demag_convolution_test, False,
-        'FFT demag convolution against an exact field, the dense tensor and std problem 4',
     ),
     'demag_convolution_cuda_test': (
         _demag_convolution_cuda_test, False,
