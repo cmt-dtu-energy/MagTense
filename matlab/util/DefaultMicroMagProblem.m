@@ -973,7 +973,8 @@ methods
                 %cut-off all values below a certain fraction specified by threshold and make the matrix sparse
                 obj.dem_appr = int32(5);
             case 'convolution'
-                %use FFT convolution with the cell-averaged (Newell) demag tensor
+                %use FFT convolution with the cell-averaged (Newell) demag tensor,
+                %from its asymptotic expansion beyond about 10 cells
                 %uniform grid only, no dense tensor, no n_macro copies. Reduces memory usage and time.
                 %With CUDA the convolution runs on the GPU (cuFFT, single precision).
                 obj.dem_appr = int32(6);

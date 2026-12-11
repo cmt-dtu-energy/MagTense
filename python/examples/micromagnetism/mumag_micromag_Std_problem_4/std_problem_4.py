@@ -63,7 +63,8 @@ def std_prob_4(
         use_avgn: use the averaged prism tensor for the demag field.
         plotting: show (or save, with figpath) the starting state and the comparison with mumag.
         demag_approx: How the demagnetization field is computed. None uses the dense tensor.
-            'convolution' uses an FFT convolution with the cell-averaged (Newell) demag tensor:
+            'convolution' uses an FFT convolution with the cell-averaged (Newell) demag tensor,
+            from its asymptotic expansion beyond about 10 cells:
             uniform grid only, no dense tensor, no n_macro copies. Reduces memory usage and time.
             With cuda=True the convolution runs on the GPU (cuFFT, single precision).
         figpath: directory to save the figures in. None shows them interactively.

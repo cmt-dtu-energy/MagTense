@@ -65,7 +65,8 @@ class MicromagProblem:
         setTimeDis:
         dem_thres: Initial value of the demag threshold is zero, i.e. it is not used.
         demag_approx: How the demagnetization field is computed. None uses the dense tensor.
-               'convolution' uses an FFT convolution with the cell-averaged (Newell) demag tensor:
+               'convolution' uses an FFT convolution with the cell-averaged (Newell) demag tensor,
+               from its asymptotic expansion beyond about 10 cells (no loss of digits on large grids):
                uniform grid only, no n_macro copies. Reduces memory usage and time.
                With cuda=True the convolution runs on the GPU (cuFFT, single precision).
         exch_nval: Number of values in the exchange operator matrix.

@@ -3135,7 +3135,8 @@ end subroutine updateDemagfieldDipFmm
     !> Convolution relies on the translation invariance of a uniform grid,
     !> does not yet include the periodic copies of the macrogeometry and stores no dense demag tensor
     !> that would be written to or read from disk.
-    !> Always uses the cell-averaged (Newell, DOI: 10.1029/93JB00694) tensor
+    !> Always uses the cell-averaged (Newell, DOI: 10.1029/93JB00694) tensor, from its asymptotic
+    !> expansion beyond about 10 cells (see DemagConvolution)
     !> @param[in] problem the struct containing the problem.
     !---------------------------------------------------------------------------
     subroutine checkDemagConvolutionInput( problem )
