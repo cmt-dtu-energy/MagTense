@@ -39,8 +39,11 @@
     implicit none          
 
     !>Module variables
-    type(MicroMagSolution) :: gb_solution
-    type(MicroMagProblem) :: gb_problem
+    !>The problem and the solution of the solve in progress. They point at the structures of the
+    !>caller for the duration of SolveLandauLifshitzEquation, which works on them in place: a
+    !>private copy held every per-cell array of the problem a second time.
+    type(MicroMagSolution),pointer :: gb_solution => null()
+    type(MicroMagProblem),pointer :: gb_problem => null()
     
     real(DP),dimension(:),allocatable :: crossX,crossY,crossZ   !>Cross product terms
     real(DP),dimension(:),allocatable :: HeffX,HeffY,HeffZ      !>Effective fields
@@ -88,15 +91,15 @@
     !>-----------------------------------------
     subroutine SolveLandauLifshitzEquation( prob, sol )
     !DEC$ ATTRIBUTES ALIAS:"solvelandaulifshitzequation_" :: SolveLandauLifshitzEquation
-    type(MicroMagProblem),intent(inout) :: prob          !> The problem data structure
-    type(MicroMagSolution),intent(inout) :: sol          !> The solution data structure
+    type(MicroMagProblem),intent(inout),target :: prob   !> The problem data structure
+    type(MicroMagSolution),intent(inout),target :: sol   !> The solution data structure
     type(MicroMagGridInfo) :: gridinfo                   !> The grid information structure
     integer :: ntot,i,j,k,ind,nt,nt_Hext,stat            !> total no. of tiles (Note from F. Durhuus: n_Hext would make more sense than nt_Hext)
     integer :: n_reject_max
     procedure(dydt_fct), pointer :: fct                  !> Input function pointer for the function to be integrated
     procedure(no_argument_fct), pointer :: fct_thermal   !> Function pointer for the function that updates the stochastic thermal field
     procedure(callback_fct),pointer :: cb_fct            !> Callback function for displaying progress
-    real(DP),dimension(:,:,:),allocatable :: M_out       !> Internal buffer for the solution (M) on the form (3*ntot,nt)
+    real(DP),dimension(:,:,:),allocatable :: M_out       !> Internal buffer for the solution (M) of the applied field being relaxed, on the form (3*ntot,nt,1)
     real(DP) :: A0_max
     real(DP) :: t_step, gamma, kB, alphaLL               !> Parameters needed for thermal factor
     real(DP),dimension(:),allocatable :: volCells        !> Cell volumes
@@ -121,9 +124,9 @@
     write(prog_str,'(A37, A8, A12)') 'MagTense version 3.0.1, compiled on: ', __TIME__, __DATE__ 
     call displayGUIMessage( trim(prog_str) ) 
     
-    !Save internal representation of the problem and the solution
-    gb_solution = sol
-    gb_problem = prob
+    !The module works on the problem and the solution of the caller in place
+    gb_solution => sol
+    gb_problem => prob
 
     !A solve stopped by abortMagTense returns to MATLAB without reaching the deallocations at the
     !end of this routine, so release any module work arrays it left behind before starting
@@ -413,7 +416,9 @@
         gb_problem%Tfact = 0
     end if
 
-    allocate(M_out(3*ntot,nt,nt_Hext))   
+    !One slot: the field loops move the result of each applied field into gb_solution%M_out before
+    !the next field is relaxed, so a slot per field would only hold every saved state a second time
+    allocate(M_out(3*ntot,nt,1))
     allocate(gb_solution%M_out(size(gb_problem%t),ntot,nt_Hext,3))
     !Zero the returned arrays rather than relying on the solve loop to fill them. With
     !dummy_run set that loop is skipped entirely and these were copied out to the caller as
@@ -550,9 +555,8 @@
     gb_demag_gpu = .false.
     gb_exch_gpu = .false.
     gb_dmi_gpu = .false.
-    !Return the correct state
-    sol = gb_solution
-    prob = gb_problem    
+    !sol and prob hold the final state already; the module must not reach them after the return
+    nullify( gb_solution, gb_problem )
 
 
     call trace%end( "SolveLandauLifshitzEquation", itimer=itimer, verbose=1 )
@@ -586,16 +590,16 @@
           ! With m0 as initial condition, integrate from t(1) to t(nt) with effective field updated at each time coordinate t, then store result in t_out and M_out.
           ! t_conv is time coordinates where convergence is tested when computing equilibrium structure (explicit solver rather than dynamic). Also included in t_out.
           ! When thermal noise is included (includeThermal = .true.) the magnetisation is normalised each timestep to prevent thermal drift
-          call relaxAtField( fct, fct_thermal, cb_fct, M_out(:,:,i), ntot, nt, i )
+          call relaxAtField( fct, fct_thermal, cb_fct, M_out(:,:,1), ntot, nt, i )
 
           !The initial state of the next solution is the previous solution result
-          gb_problem%m0 = M_out(:,nt,i)
-          call predictorRecord( gb_problem%Hext(i,2:4), M_out(:,nt,i), gb_solution%min_status(i), ntot )
+          gb_problem%m0 = M_out(:,nt,1)
+          call predictorRecord( gb_problem%Hext(i,2:4), M_out(:,nt,1), gb_solution%min_status(i), ntot )
 
           !Store the solution
-          gb_solution%M_out(:,:,i,1) =  transpose( M_out(1:ntot,:,i) )
-          gb_solution%M_out(:,:,i,2) =  transpose( M_out((ntot+1):2*ntot,:,i) )
-          gb_solution%M_out(:,:,i,3) =  transpose( M_out((2*ntot+1):3*ntot,:,i)  )
+          gb_solution%M_out(:,:,i,1) =  transpose( M_out(1:ntot,:,1) )
+          gb_solution%M_out(:,:,i,2) =  transpose( M_out((ntot+1):2*ntot,:,1) )
+          gb_solution%M_out(:,:,i,3) =  transpose( M_out((2*ntot+1):3*ntot,:,1)  )
 
           call StoreHeffComponents ( gb_problem, gb_solution )
       enddo
@@ -707,14 +711,14 @@
       call displayGUIMessage( trim(prog_str) )
 
       call predictorReset()
-      call relaxAtField( fct, fct_thermal, cb_fct, M_out(:,:,i_acc), ntot, nt, i_acc )
+      call relaxAtField( fct, fct_thermal, cb_fct, M_out(:,:,1), ntot, nt, i_acc )
 
-      m_accepted = M_out(:,nt,i_acc)
+      m_accepted = M_out(:,nt,1)
       gb_problem%m0 = m_accepted
       call predictorRecord( H_current, m_accepted, gb_solution%min_status(i_acc), ntot )
-      gb_solution%M_out(:,:,i_acc,1) =  transpose( M_out(1:ntot,:,i_acc) )
-      gb_solution%M_out(:,:,i_acc,2) =  transpose( M_out((ntot+1):2*ntot,:,i_acc) )
-      gb_solution%M_out(:,:,i_acc,3) =  transpose( M_out((2*ntot+1):3*ntot,:,i_acc)  )
+      gb_solution%M_out(:,:,i_acc,1) =  transpose( M_out(1:ntot,:,1) )
+      gb_solution%M_out(:,:,i_acc,2) =  transpose( M_out((ntot+1):2*ntot,:,1) )
+      gb_solution%M_out(:,:,i_acc,3) =  transpose( M_out((2*ntot+1):3*ntot,:,1)  )
       call StoreHeffComponents ( gb_problem, gb_solution )
 
       n_reject = 0
@@ -789,10 +793,10 @@
               gb_abort_dM = 0.0_DP
           endif
 
-          call relaxAtField( fct, fct_thermal, cb_fct, M_out(:,:,i_trial), ntot, nt, i_trial )
+          call relaxAtField( fct, fct_thermal, cb_fct, M_out(:,:,1), ntot, nt, i_trial )
           gb_abort_dM = 0.0_DP
 
-          m_trial = M_out(:,nt,i_trial)
+          m_trial = M_out(:,nt,1)
           dM = adaptiveStepMetric(m_before, m_trial, ntot)
 
           m_parallel_before = meanMagnetisationAlongField(m_before, ntot, H_dir)
@@ -880,9 +884,9 @@
           gb_problem%Hext(i_acc,1) = 0.0_DP
           gb_problem%Hext(i_acc,2:4) = H_current
 
-          gb_solution%M_out(:,:,i_acc,1) =  transpose( M_out(1:ntot,:,i_trial) )
-          gb_solution%M_out(:,:,i_acc,2) =  transpose( M_out((ntot+1):2*ntot,:,i_trial) )
-          gb_solution%M_out(:,:,i_acc,3) =  transpose( M_out((2*ntot+1):3*ntot,:,i_trial)  )
+          gb_solution%M_out(:,:,i_acc,1) =  transpose( M_out(1:ntot,:,1) )
+          gb_solution%M_out(:,:,i_acc,2) =  transpose( M_out((ntot+1):2*ntot,:,1) )
+          gb_solution%M_out(:,:,i_acc,3) =  transpose( M_out((2*ntot+1):3*ntot,:,1)  )
 
           call StoreHeffComponents ( gb_problem, gb_solution )
 
@@ -2588,7 +2592,9 @@
     if (any(problem%K0 .ne. 0)) then
         call uniaxialAnisotropyField( problem%Kfact, problem%Axx, problem%Axy, problem%Axz, problem%Ayy, problem%Ayz, &
             problem%Azz, solution%Mx, solution%My, solution%Mz, solution%Hkx, solution%Hky, solution%Hkz )
-    else
+    else if ( allocated(problem%Kfact_arr) ) then
+        !General expansion. Without any anisotropy Kfact_arr is not allocated and the field stays
+        !at the zeros that initializeSolution put there.
         call trace%begin( "updateAnisotropy_calc", itimer=itimer2, verbose=2 )
         call generalAnisotropyField( problem%CrystalAxis, problem%Kfact_arr, solution%Mx, solution%My, solution%Mz, &
             solution%Hkx, solution%Hky, solution%Hkz )
@@ -3787,25 +3793,32 @@ end subroutine updateDemagfieldDipFmm
     subroutine ComputeAnisotropyTerm3D( problem )
     type(MicroMagProblem),intent(inout) :: problem             !> Struct containing the problem
     
-    integer :: nx,ny,nz,ntot, i
+    integer :: nx,ny,nz,ntot, i, nK
+    logical :: hasK0arr, hasCubic
+    real(DP),dimension(:,:,:),allocatable :: axes
     integer, save :: itimer = 0
     
     ntot = size(problem%Ms)
 
     call trace%begin( "ComputeAnisotropyTerm3D", itimer=itimer, verbose=1 )
+    !K0_arr may be left out (not allocated) by the caller when it is not used
+    hasK0arr = .false.
+    if ( allocated(problem%K0_arr) ) hasK0arr = any( problem%K0_arr .ne. 0 )
+    hasCubic = any(problem%K1 .ne. 0) .or. any(problem%K2 .ne. 0)
+    if ( allocated(problem%Kfact_arr) ) deallocate( problem%Kfact_arr )
     !--- We use the general formulation introduced in updateAnisotropy
     !--- If the user has specified a value for the uniaxial anisotropy or the cubic anisotropy, we use transform
     !--- those to the general matrix formulation
-    allocate(problem%Kfact_arr(size(problem%Ms),6,3))
-    problem%Kfact_arr(:,:,:) = 0.0
+    !--- Kfact_arr, 18 values per cell, is only allocated when that formulation is used: not for the
+    !--- uniaxial anisotropy, which has its own path, and not when there is no anisotropy at all.
+    !--- updateAnisotropy and computeEnergies take a Kfact_arr that is not allocated as no general term.
     
     !The three ways of specifying the anisotropy are not combined by the code below: the uniaxial
     !K0 is evaluated through its own Axx..Azz path in updateAnisotropy, while the cubic K1/K2 and
     !the general K0_arr share the Kfact_arr path. Combining K0 with either of the other two used to
     !drop the other term without saying so, so it is now rejected outright. K1/K2 and K0_arr are
     !compatible - they live in the same rotated frame - and are summed.
-    if ( any(problem%K0 .ne. 0) .and. &
-         ( any(problem%K1 .ne. 0) .or. any(problem%K2 .ne. 0) .or. any(problem%K0_arr .ne. 0) ) ) then
+    if ( any(problem%K0 .ne. 0) .and. ( hasCubic .or. hasK0arr ) ) then
         call displayGUIMessage( 'MagTense: the uniaxial anisotropy K0 cannot be combined with K1, K2 or K0_arr' )
         call displayGUIMessage( 'MagTense: express the uniaxial term through K0_arr(:,1,:) instead, or set K0 to zero' )
         call abortMagTense( 'ComputeAnisotropyTerm3D: K0 cannot be combined with K1, K2 or K0_arr' )
@@ -3813,9 +3826,6 @@ end subroutine updateDemagfieldDipFmm
 
     if (any(problem%K0 .ne. 0)) then !Uniaxial anisotropy
         call displayGUIMessage( 'Assuming uniaxial anisotropy' )
-        do i = 1,size(problem%Ms)
-            problem%Kfact_arr(i,1,3) = problem%K0(i) / ( mu0 * problem%Ms(i) )
-        end do
 
         !Note: this branch deliberately does not touch problem%CrystalAxis. It used to overwrite
         !row 3 with u_ea and leave rows 1 and 2 at whatever the caller passed, which produced a
@@ -3835,13 +3845,40 @@ end subroutine updateDemagfieldDipFmm
         problem%Azz = problem%u_ea(:,3) * problem%u_ea(:,3)
 
         
-    else
+    else if ( hasK0arr .or. hasCubic ) then
         !General anisotropy. K0_arr is the base, and the cubic constants are added on top of it.
-        do i = 1,size(problem%Ms)
-            problem%Kfact_arr(i,:,:) = problem%K0_arr(i,:,:) / ( mu0 * problem%Ms(i) )
-        end do
+        !K0_arr holds one expansion per cell, or a single one that applies to every cell.
+        allocate(problem%Kfact_arr(ntot,6,3))
+        problem%Kfact_arr(:,:,:) = 0.0
+        if ( hasK0arr ) then
+            nK = size(problem%K0_arr,1)
+            if ( nK .ne. 1 .and. nK .ne. ntot ) then
+                call abortMagTense( 'ComputeAnisotropyTerm3D: K0_arr must have one expansion or one per cell' )
+            endif
+            do i = 1,ntot
+                problem%Kfact_arr(i,:,:) = problem%K0_arr(min(i,nK),:,:) / ( mu0 * problem%Ms(i) )
+            end do
+        endif
 
-        if (any(problem%K1 .ne. 0) .or. any(problem%K2 .ne. 0)) then !Cubic anisotropy
+        !The crystal axes: one frame per cell, a single frame for every cell, or none, which is
+        !the frame of the grid (unit matrix). generalAnisotropyField reads one frame per cell.
+        if ( .not. allocated(problem%CrystalAxis) ) then
+            allocate( problem%CrystalAxis(ntot,3,3) )
+            problem%CrystalAxis = 0.0_DP
+            problem%CrystalAxis(:,1,1) = 1.0_DP
+            problem%CrystalAxis(:,2,2) = 1.0_DP
+            problem%CrystalAxis(:,3,3) = 1.0_DP
+        else if ( size(problem%CrystalAxis,1) .eq. 1 .and. ntot .gt. 1 ) then
+            allocate( axes(ntot,3,3) )
+            do i = 1,ntot
+                axes(i,:,:) = problem%CrystalAxis(1,:,:)
+            end do
+            call move_alloc( axes, problem%CrystalAxis )
+        else if ( size(problem%CrystalAxis,1) .ne. ntot ) then
+            call abortMagTense( 'ComputeAnisotropyTerm3D: CrystalAxis must have one frame or one per cell' )
+        endif
+
+        if ( hasCubic ) then !Cubic anisotropy
             call displayGUIMessage( 'Assuming cubic anisotropy' )
             !The sign is negative because updateAnisotropy negates the whole expansion on the way
             !back out of the rotated frame, which is what makes a positive K0 an easy axis. Feeding

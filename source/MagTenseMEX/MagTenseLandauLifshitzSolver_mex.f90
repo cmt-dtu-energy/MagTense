@@ -30,8 +30,8 @@
       integer*4 ComplexFlag,classid             !>Flags for communicating with ML
       integer*4 mxIsDouble, mxIsInt32, mxIsStruct, mxClassIDFromClassName  !>Various MEX functions
       type(auxInit_t) :: auxInit                !> The auxiliary init structure
-      type(MicroMagProblem) :: problem          !> The problem structure
-      type(MicroMagSolution) :: solution        !> The solution structure
+      type(MicroMagProblem),target :: problem   !> The problem structure
+      type(MicroMagSolution),target :: solution !> The solution structure
       type(MicroMagGridInfo) :: gridinfo        !> The grid information structure
       
       character(len=40) :: interpn

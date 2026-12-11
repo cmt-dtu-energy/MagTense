@@ -57,7 +57,6 @@ module ODE_Solvers
         logical :: includeThermal
         
         integer :: neq, nt, nt_conv
-        real, allocatable, dimension(:,:) :: yderiv_out         !>The derivative of y_i wrt t at each time step
     
         !find the no. of equations and the no. of requested timesteps
         ode_last_converged = .false.
@@ -75,16 +74,9 @@ module ODE_Solvers
         !Call the solver
         if ( solver_flag .eq. useCVODEFalse ) then
 
-            !Allocate the derivative output array
-            allocate(yderiv_out(neq, nt))
-            yderiv_out(:,:) = 0
-
             !Call the solver
-            call MagTense_ODE_RKSuite( fct, neq, t, nt, y0, t_out, y_out, yderiv_out, includeThermal, fct_thermal, callback, callback_display, tol, thres_value, nt_conv, t_conv, conv_tol, rksuite_verbose )
+            call MagTense_ODE_RKSuite( fct, neq, t, nt, y0, t_out, y_out, includeThermal, fct_thermal, callback, callback_display, tol, thres_value, nt_conv, t_conv, conv_tol, rksuite_verbose )
             
-            !clean-up
-            deallocate(yderiv_out)
-
         else if ( solver_flag .eq. useCVODETrue ) then
 #if USE_CVODE
             !Do the magic for CVODE
@@ -118,10 +110,9 @@ module ODE_Solvers
     !> @param[in] ystart, the initial condition of the y-vector (size neq)
     !> @param[inout] t_out output array with the times at which y_i are found
     !> @param[inout] y_out output array with the y_i values
-    !> @param[inut] yderiv_out output array with dy_i/dt at each time
     !> @param[in] callback procedure pointer to callback to Matlab for progress updates
     !---------------------------------------------------------------------------
-    subroutine MagTense_ODE_RKSuite( fct, neq, t, nt, ystart,  t_out, y_out, yderiv_out, includeThermal, fct_thermal, callback, callback_display, tol, thres_value, nt_conv, t_conv, conv_tol, rksuite_verbose )
+    subroutine MagTense_ODE_RKSuite( fct, neq, t, nt, ystart,  t_out, y_out, includeThermal, fct_thermal, callback, callback_display, tol, thres_value, nt_conv, t_conv, conv_tol, rksuite_verbose )
         
         !======= Declarations =========
         procedure(dydt_fct), pointer :: fct                  !>Input function pointer for the function to be integrated
@@ -131,7 +122,6 @@ module ODE_Solvers
         real,dimension(neq),intent(in) :: ystart             !>Input initial conditions (y at t=0), size neq
         real,dimension(nt),intent(inout) :: t_out            !>Array for the actual time values where the solution was found
         real,dimension(neq,nt),intent(inout) :: y_out        !>Array returning the solution at the times in t_out
-        real,dimension(neq,nt),intent(inout) :: yderiv_out   !>Array returning dy/dt at the times in t_out
         procedure(callback_fct), pointer :: callback         !>Callback function
         integer,intent(in) :: callback_display               !>Sets at what time index values Fortran displays the results in Matlab
         real,intent(in) :: tol                               !>Relative tolerance
@@ -298,7 +288,6 @@ module ODE_Solvers
             !t_conv adds times that are not in t.
             if ( any( t .eq. t_comb_unique(i) ) ) then
                 y_out(:,k) = y_step
-                yderiv_out(:,k) = yderiv_step
                 t_out(k) = t_step
                 k = k+1
             endif
@@ -308,7 +297,6 @@ module ODE_Solvers
                 !the callers read as the final state - is always filled
                 do while ( k .le. nt )
                     y_out(:,k) = y_step
-                    yderiv_out(:,k) = yderiv_step
                     t_out(k) = t(k)
                     k = k + 1
                 enddo
