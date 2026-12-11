@@ -65,6 +65,7 @@
     real(DP),dimension(3) :: gb_abort_ref = 0.0_DP
     logical :: gb_exch_gpu = .false.                            !>The exchange field is computed on the GPU (see initExchangeGpu)
     logical :: gb_dmi_gpu = .false.                             !>The DMI field is added on the GPU with the exchange field
+    logical :: gb_demag_gpu = .false.                           !>The FFT demag convolution is computed on the GPU (see initDemagConvGpu)
     integer,parameter :: par_grain = 16384                      !>Cells per task of the taskloops over the cells (see computeHeff)
     real(DP),dimension(:),allocatable :: gb_exch_diag           !>Diagonal of the exchange operator A_exch, read once for the minimizer's preconditioner
     !>The Zhang-Li operator A_stt as 1-based CSR (row pointers, columns, values), for the fused
@@ -74,7 +75,7 @@
 
     private :: gb_solution,gb_problem,crossX,crossY,crossZ,HeffX,HeffY,HeffZ,HeffX2,HeffY2,HeffZ2,gb_cellVol,gb_demagConv,n_feval_count
     private :: pred_m1,pred_m2,pred_H1,pred_H2,pred_n,pred_tau,pred_u,pred_ratio_max,pred_dm_max
-    private :: gb_metric_w,gb_abort_dM,gb_abort_ref,gb_exch_gpu,gb_dmi_gpu,par_grain,gb_exch_diag
+    private :: gb_metric_w,gb_abort_dM,gb_abort_ref,gb_exch_gpu,gb_dmi_gpu,gb_demag_gpu,par_grain,gb_exch_diag
     private :: gb_stt_ptr,gb_stt_col,gb_stt_val
 
     contains
@@ -129,6 +130,10 @@
     if ( allocated(crossX) ) deallocate( crossX, crossY, crossZ, HeffX, HeffY, HeffZ, HeffX2, HeffY2, HeffZ2 )
     if ( allocated(gb_cellVol) ) deallocate( gb_cellVol )
     call freeDemagConvolution( gb_demagConv ) ! edit by Juliane, jbjbu@dtu.dk
+#if USE_CUDA
+    if ( gb_demag_gpu ) call cudaDemagConvDestroy()
+#endif
+    gb_demag_gpu = .false.
 
     !Calculate the local scaled coefficients for the LLG equation
     !"J" : exchange term
@@ -212,7 +217,10 @@
             call displayGUIMessage( 'Copying to CUDA' ) 
 #if USE_CUDA
             !Initialize the Cuda arrays and load the demag tensors into the GPU memory
-            if ( ( gb_problem%demag_approximation .eq. DemagApproximationThreshold ) .or. ( gb_problem%demag_approximation .eq. DemagApproximationThresholdFraction ) ) then
+            if ( gb_problem%demag_approximation .eq. DemagApproximationConvolution ) then
+                !The FFT convolution has no matrices; its kernel went to the GPU in initDemagConvGpu
+                continue
+            elseif ( ( gb_problem%demag_approximation .eq. DemagApproximationThreshold ) .or. ( gb_problem%demag_approximation .eq. DemagApproximationThresholdFraction ) ) then
                 !If the matrices are sparse
                 call displayGUIMessage( 'Initializing sparse matrices on CUDA' )
                 call cudaInit_sparse( gb_problem%K_s )        
@@ -537,7 +545,9 @@
           call cudaDestroy()
       endif
       if ( gb_exch_gpu ) call cudaExchangeDestroy()
+      if ( gb_demag_gpu ) call cudaDemagConvDestroy()
     #endif
+    gb_demag_gpu = .false.
     gb_exch_gpu = .false.
     gb_dmi_gpu = .false.
     !Return the correct state
@@ -2436,6 +2446,49 @@
 #endif
     end subroutine initExchangeGpu
 
+
+    !>-----------------------------------------
+    !> @brief
+    !> Moves the FFT demag convolution (DemagApproximationConvolution) to the GPU when useCuda is on:
+    !> the transformed kernel that initDemagConvolution has just built in gb_demagConv is uploaded,
+    !> and the field is from then on computed by cudaDemagConvApply in updateDemagfield.
+    !> The CPU stays in use when MagTense is built without CUDA, when useCuda is off, when
+    !> MAGTENSE_DEMAGCONV_GPU=0 is set and when the GPU initialization fails (e.g. out of memory).
+    !> @param[in] problem the struct containing the problem
+    !>-----------------------------------------
+    subroutine initDemagConvGpu( problem )
+    type(MicroMagProblem),intent(in) :: problem
+    integer :: status
+    real(DP) :: bytes, imagRatio
+    character(len=100) :: prog_str
+
+    gb_demag_gpu = .false.
+#if USE_CUDA
+    if ( problem%useCuda .ne. useCudaTrue ) return
+    call cudaDemagConvInit( gb_demagConv, problem%Ms, status, bytes, imagRatio )
+    !The transformed kernel is real apart from round-off, which grows with the number of cells
+    !along an axis because the Newell tensor cancels at large offsets. Single precision is 6e-8
+    if ( imagRatio .gt. 1.0e-6_DP ) then
+        write(prog_str,'(A,ES8.1,A)') 'Demag convolution: round-off of the kernel at large cell offsets is ', imagRatio, ' (relative)'
+        call displayGUIMessage( trim(prog_str) )
+    endif
+    gb_demag_gpu = ( status .eq. 0 )
+    select case ( status )
+    case ( 0 )
+        !The kernel is on the GPU now, so the copy of the CPU version is released. Should the GPU
+        !fail later, updateDemagfield builds it again.
+        call freeDemagConvolution( gb_demagConv )
+        write(prog_str,'(A,F8.1,A)') 'Demag convolution on the GPU (', bytes / 2.0_DP**20, ' MB)'
+        call displayGUIMessage( trim(prog_str) )
+    case ( 1 )
+        call displayGUIMessage( 'Demag convolution on the CPU (MAGTENSE_DEMAGCONV_GPU=0)' )
+    case default
+        write(prog_str,'(A,I3,A)') 'Demag convolution on the CPU (GPU initialization failed, status ', status, ')'
+        call displayGUIMessage( trim(prog_str) )
+    end select
+#endif
+    end subroutine initDemagConvGpu
+
     
     !>-----------------------------------------
     !> @author Kaspar K. Nielsen, kasparkn@gmail.com, DTU, 2019
@@ -2695,6 +2748,7 @@ end subroutine updateDemagfieldDipFmm
     complex(kind=4) :: alpha_c, beta_c
     real(SP), dimension(:), allocatable :: temp, mx, my, mz
     real(DP), dimension(:), allocatable :: Hx, Hy, Hz   !> Demag field of the convolution, in double precision
+    logical :: convOnGpu                                !> The convolution of this call was done on the GPU
     character*(100) :: prog_str
     integer, save :: itimer = 0
 
@@ -2751,13 +2805,32 @@ end subroutine updateDemagfieldDipFmm
         endif
     elseif ( problem%demag_approximation .eq. DemagApproximationConvolution ) then ! edit by Juliane, jbjbudtu.dk
         !FFT convolution on the uniform grid (DemagConvolution). The dense path scales the tensor
-        !columns by Ms; here the magnetization of each cell, Ms*m, is passed instead, in double precision
-        allocate( Hx(ntot), Hy(ntot), Hz(ntot) )
-        call applyDemagConvolution( gb_demagConv, problem%Ms * solution%Mx, problem%Ms * solution%My, problem%Ms * solution%Mz, Hx, Hy, Hz )
-        solution%HmX = real( Hx, SP )
-        solution%HmY = real( Hy, SP )
-        solution%HmZ = real( Hz, SP )
-        deallocate( Hx, Hy, Hz )
+        !columns by Ms; here the magnetization of each cell, Ms*m, is passed instead
+        convOnGpu = .false.
+#if USE_CUDA
+        if ( gb_demag_gpu ) then
+            !On the GPU in single precision (cuFFT); Ms is multiplied on there
+            call cudaDemagConvApply( solution%Mx_s, solution%My_s, solution%Mz_s, solution%HmX, solution%HmY, solution%HmZ, stat )
+            convOnGpu = ( stat .eq. 0 )
+            if ( .not. convOnGpu ) then
+                !The kernel of the CPU version was released when the GPU took over, so build it again
+                call displayGUIMessage( 'Demag convolution on the GPU failed - continuing on the CPU' )
+                call cudaDemagConvDestroy()
+                gb_demag_gpu = .false.
+                call initDemagConvolution( gb_demagConv, (/ problem%grid%nx, problem%grid%ny, problem%grid%nz /), &
+                    (/ problem%grid%dx, problem%grid%dy, problem%grid%dz /) )
+            endif
+        endif
+#endif
+        if ( .not. convOnGpu ) then
+            !On the CPU in double precision (MKL)
+            allocate( Hx(ntot), Hy(ntot), Hz(ntot) )
+            call applyDemagConvolution( gb_demagConv, problem%Ms * solution%Mx, problem%Ms * solution%My, problem%Ms * solution%Mz, Hx, Hy, Hz )
+            solution%HmX = real( Hx, SP )
+            solution%HmY = real( Hy, SP )
+            solution%HmZ = real( Hz, SP )
+            deallocate( Hx, Hy, Hz )
+        endif
     elseif ( ( problem%demag_approximation .eq. DemagApproximationFFTThreshold ) .or. ( problem%demag_approximation .eq. DemagApproximationFFTThresholdFraction ) ) then
 
         if ( problem%useCuda .eq. useCudaFalse ) then
@@ -3050,7 +3123,7 @@ end subroutine updateDemagfieldDipFmm
     !> @author Juliane Bjørn Budde, jbjbu@dtu.dk, DTU, 2026
     !> @brief
     !> Stops on settings that FFT demag convolution (DemagApproximationConvolution) does not support.
-    !> Convolution relies on the translation invariance of a uniform grid, currently only runs on CPU,
+    !> Convolution relies on the translation invariance of a uniform grid,
     !> does not yet include the periodic copies of the macrogeometry and stores no dense demag tensor
     !> that would be written to or read from disk.
     !> Always uses the cell-averaged (Newell, DOI: 10.1029/93JB00694) tensor
@@ -3063,10 +3136,6 @@ end subroutine updateDemagfieldDipFmm
         call displayGUIMessage( 'MagTense: the convolution demag approximation needs a uniform grid' )
         call abortMagTense( 'checkDemagConvolutionInput: convolution needs a uniform grid' )
     endif
-    if ( problem%useCuda .eq. useCudaTrue ) then
-        call displayGUIMessage( 'MagTense: the convolution demag approximation is not currently available with CUDA' )
-        call abortMagTense( 'checkDemagConvolutionInput: convolution is not available with CUDA' )
-    endif
     if ( .not. all( problem%macrogrid%n_macro .eq. 0 ) ) then
         call displayGUIMessage( 'MagTense: the convolution demag approximation does not currently include' )
         call displayGUIMessage( 'MagTense: the periodic copies of the macrogeometry (n_macro)' )
@@ -3078,9 +3147,9 @@ end subroutine updateDemagfieldDipFmm
         call displayGUIMessage( 'MagTense: that can be written to or read from disk' )
         call abortMagTense( 'checkDemagConvolutionInput: convolution has no tensor file' )
     endif
-#if USE_FMM3D
-    if ( problem%use_fmm ) then
-        call displayGUIMessage( 'MagTense: the convolution demag approximation cannot currently be combined with use_fmm' )
+#if USE_CDFMM
+    if ( problem%use_cdfmm ) then
+        call displayGUIMessage( 'MagTense: the convolution demag approximation cannot be combined with the FMM (dip-fmm)' )
         call abortMagTense( 'checkDemagConvolutionInput: convolution and FMM both selected' )
     endif
 #endif
@@ -3220,6 +3289,8 @@ end subroutine updateDemagfieldDipFmm
     if ( problem%demag_approximation .eq. DemagApproximationConvolution ) then ! edit by Juliane, jbjbu@dtu.dk
         call initDemagConvolution( gb_demagConv, (/ nx, ny, nz /), &
             (/ problem%grid%dx, problem%grid%dy, problem%grid%dz /) )
+        !With CUDA the convolution moves to the GPU
+        call initDemagConvGpu( problem )
         call trace%end( "ComputeDemagfieldTensor", itimer=itimer, verbose=1 )
         return
     endif

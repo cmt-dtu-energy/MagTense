@@ -7,9 +7,11 @@ numpy==2.3.2
 # CUDA 13 dropped the -cuXX suffix from these wheels; the -cu13 names on PyPI
 # are unrelated 0.0.1 placeholders. cusparse is pinned to its own 12.8 line on
 # purpose - the cuSPARSE library version is independent of the toolkit version,
-# and 12.8.2.51 is the build that ships inside CUDA 13.3.
+# and 12.8.2.51 is the build that ships inside CUDA 13.3. The same holds for
+# cuFFT, whose 12.3 line is the one inside CUDA 13.3.
 nvidia-cublas==13.*
 nvidia-cuda-runtime==13.*
+nvidia-cufft==12.3.*
 nvidia-cusparse==12.8.*
 nvidia-nvjitlink==13.*
 scipy>=1.16.0

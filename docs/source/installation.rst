@@ -30,7 +30,7 @@ For GPU support, the CUDA runtime libraries have to be present as well:
 
 .. code-block:: bash
 
-    pip install nvidia-cuda-runtime nvidia-cublas nvidia-cusparse nvidia-nvjitlink
+    pip install nvidia-cuda-runtime nvidia-cublas nvidia-cusparse nvidia-cufft nvidia-nvjitlink
 
 ----------------------------------------------
 Usage

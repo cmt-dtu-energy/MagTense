@@ -109,15 +109,15 @@ end
 
 if (USE_CUDA)
     if (ispc)
-        CUDA = ['-L' cuda_root ' -lcublas -lcudart -lcuda -lcusparse'];
+        CUDA = ['-L' cuda_root ' -lcublas -lcudart -lcuda -lcusparse -lcufft'];
         % if (VS_STUDIO)
-            OBJS = ['OBJS="$OBJS ' FortranCuda_path '/MagTenseCudaBlasICLWrapper.obj ' FortranCuda_path '/MagTenseCudaBlas.obj ' FortranCuda_path '/MagTenseCudaExchange.obj" '];
+            OBJS = ['OBJS="$OBJS ' FortranCuda_path '/MagTenseCudaBlasICLWrapper.obj ' FortranCuda_path '/MagTenseCudaBlas.obj ' FortranCuda_path '/MagTenseCudaExchange.obj ' FortranCuda_path '/MagTenseCudaDemagConv.obj" '];
         % else
             % OBJS = ['OBJS="$OBJS ' FortranCuda_path '/MagTenseCudaBlasICLWrapper.o ' FortranCuda_path '/MagTenseCudaBlas.o" '];
         % end
     else
-        CUDA = ['-Wl,-Bdynamic ' '-L' cuda_root ' -lcublas -lcudart -lcusparse'];
-        OBJS = ['OBJS="$OBJS ' FortranCuda_path '/MagTenseCudaBlasICLWrapper.o ' FortranCuda_path '/MagTenseCudaBlas.o ' FortranCuda_path '/MagTenseCudaExchange.o" '];
+        CUDA = ['-Wl,-Bdynamic ' '-L' cuda_root ' -lcublas -lcudart -lcusparse -lcufft'];
+        OBJS = ['OBJS="$OBJS ' FortranCuda_path '/MagTenseCudaBlasICLWrapper.o ' FortranCuda_path '/MagTenseCudaBlas.o ' FortranCuda_path '/MagTenseCudaExchange.o ' FortranCuda_path '/MagTenseCudaDemagConv.o" '];
     end
     BUILD_MagTenseMicroMag = BUILD;
 else

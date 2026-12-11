@@ -53,6 +53,8 @@ dependencies:
   - intel-sycl-rt=2025.2.1=intel_1000
   - libcublas=13.6.0.2=hd7d98ca_0
   - libcublas-dev=13.6.0.2=hd7d98ca_0
+  - libcufft=12.3.0.29=hd7d98ca_0
+  - libcufft-dev=12.3.0.29=hd7d98ca_0
   - libcusparse=12.8.2.51=hd7d98ca_0
   - libcusparse-dev=12.8.2.51=hd7d98ca_0
   - libexpat=2.7.1=hac47afa_0

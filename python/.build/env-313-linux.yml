@@ -58,6 +58,8 @@ dependencies:
   - ld_impl_linux-64=2.44=h1423503_1
   - libcublas=13.6.0.2=h2ef3463_0
   - libcublas-dev=13.6.0.2=h2ef3463_0
+  - libcufft=12.3.0.29=h919cf08_0
+  - libcufft-dev=12.3.0.29=h919cf08_0
   - libcurl=8.14.1=h332b0f4_0
   - libcusparse=12.8.2.51=hf6fa245_0
   - libcusparse-dev=12.8.2.51=hf6fa245_0

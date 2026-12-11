@@ -6,6 +6,7 @@
 module FortranCuda
 
 use MicroMagParameters
+use DemagConvolution, only : DemagConvolutionPlan
 use, intrinsic :: iso_c_binding, only : c_int, c_ptr, c_null_ptr, c_associated
 
 implicit none
@@ -89,6 +90,33 @@ implicit none
 
         subroutine cu_exchange_destroy() bind(C, name="cu_exchange_destroy")
         end subroutine cu_exchange_destroy
+
+        !> The FFT demag convolution on the GPU (MagTenseCudaDemagConv.cu)
+        function cu_demagconv_init( n, L, Ms, Lc, bytes ) bind(C, name="cu_demagconv_init")
+            use, intrinsic :: iso_c_binding, only: c_int, c_float, c_double
+            integer(c_int) :: cu_demagconv_init
+            integer(c_int),dimension(3),intent(in) :: n, L
+            real(c_float),dimension(*),intent(in) :: Ms
+            integer(c_int),dimension(3),intent(out) :: Lc
+            real(c_double),intent(out) :: bytes
+        end function cu_demagconv_init
+
+        function cu_demagconv_set_kernel( comp, K ) bind(C, name="cu_demagconv_set_kernel")
+            use, intrinsic :: iso_c_binding, only: c_int, c_float
+            integer(c_int) :: cu_demagconv_set_kernel
+            integer(c_int),intent(in) :: comp
+            real(c_float),dimension(*),intent(in) :: K
+        end function cu_demagconv_set_kernel
+
+        function cu_demagconv_apply( Mx, My, Mz, Hx, Hy, Hz ) bind(C, name="cu_demagconv_apply")
+            use, intrinsic :: iso_c_binding, only: c_int, c_float
+            integer(c_int) :: cu_demagconv_apply
+            real(c_float),dimension(*),intent(in) :: Mx, My, Mz
+            real(c_float),dimension(*),intent(inout) :: Hx, Hy, Hz
+        end function cu_demagconv_apply
+
+        subroutine cu_demagconv_destroy() bind(C, name="cu_demagconv_destroy")
+        end subroutine cu_demagconv_destroy
 
     end interface
 
@@ -318,6 +346,97 @@ implicit none
     subroutine cudaExchangeDestroy()
     call cu_exchange_destroy()
     end subroutine cudaExchangeDestroy
+
+
+    !> Moves the FFT demag convolution of a plan to the GPU, for cudaDemagConvApply.
+    !> The transformed kernel of the plan is purely real, because every tensor component is even
+    !> or odd along each axis. Its real part is uploaded in single precision on the half spectrum
+    !> that the real-to-complex transform of the GPU works on, one component at a time, with the
+    !> 1/(L1*L2*L3) of the unnormalized transforms folded in.
+    !> @param[in] plan the convolution plan from initDemagConvolution
+    !> @param[in] Ms the saturation magnetization of every cell
+    !> @param[out] status 0: on the GPU, 1: disabled by MAGTENSE_DEMAGCONV_GPU=0, <0: failed (the CPU is used)
+    !> @param[out] bytes the GPU memory held by the convolution
+    !> @param[out] imagRatio the largest imaginary part of the transformed kernel relative to its
+    !> largest real part. It is round-off of the tensor at large cell offsets, where the Newell
+    !> formula cancels, and so a measure of the error of the kernel; the CPU version has the same.
+    !> A value above 1e-3 can only be a kernel without the expected symmetry and gives status -3.
+    subroutine cudaDemagConvInit( plan, Ms, status, bytes, imagRatio )
+    use, intrinsic :: iso_c_binding, only : c_float
+    type(DemagConvolutionPlan),intent(in) :: plan
+    real(DP),dimension(:),intent(in) :: Ms
+    integer,intent(out) :: status
+    real(DP),intent(out) :: bytes, imagRatio
+
+    integer(c_int),dimension(3) :: Lc
+    real(c_float),dimension(:),allocatable :: Khalf
+    real(DP) :: scale, maxRe, maxIm
+    real(DP),parameter :: imagTol = 1.0e-3_DP   !> Largest imaginary part accepted, relative to the largest real part
+
+    bytes = 0
+    imagRatio = 0
+    if ( size(Ms) .ne. product(plan%n) .or. .not. allocated(plan%Kxx) ) then
+        status = -2
+        return
+    endif
+    status = cu_demagconv_init( plan%n, plan%L, real( Ms, c_float ), Lc, bytes )
+    if ( status .ne. 0 ) return
+
+    allocate( Khalf(product(Lc)) )
+    scale = 1.0_DP / product( real( plan%L, DP ) )
+    maxRe = 0
+    maxIm = 0
+    call upload( plan%Kxx, 1 )
+    call upload( plan%Kxy, 2 )
+    call upload( plan%Kxz, 3 )
+    call upload( plan%Kyy, 4 )
+    call upload( plan%Kyz, 5 )
+    call upload( plan%Kzz, 6 )
+    deallocate( Khalf )
+
+    !A large imaginary part means the kernel does not have the symmetry the GPU version relies on
+    if ( maxRe .gt. 0 ) imagRatio = maxIm / maxRe
+    if ( status .eq. 0 .and. maxIm .gt. imagTol * maxRe ) status = -3
+    if ( status .ne. 0 ) call cu_demagconv_destroy()
+
+    contains
+
+        subroutine upload( K, comp )
+        complex(DP),dimension(:),intent(in) :: K
+        integer,intent(in) :: comp
+        integer :: i, j, kk, src, dst
+
+        if ( status .ne. 0 ) return
+        !$omp parallel do private(i,j,kk,src,dst) reduction(max:maxRe,maxIm) collapse(2)
+        do kk = 0, Lc(3)-1
+            do j = 0, Lc(2)-1
+                do i = 0, Lc(1)-1
+                    src = 1 + i + plan%L(1) * ( j + plan%L(2) * kk )
+                    dst = 1 + i + Lc(1) * ( j + Lc(2) * kk )
+                    Khalf(dst) = real( scale * real( K(src), DP ), c_float )
+                    maxRe = max( maxRe, abs( real( K(src), DP ) ) )
+                    maxIm = max( maxIm, abs( aimag( K(src) ) ) )
+                enddo
+            enddo
+        enddo
+        !$omp end parallel do
+        if ( cu_demagconv_set_kernel( comp, Khalf ) .ne. 0 ) status = -1
+        end subroutine upload
+
+    end subroutine cudaDemagConvInit
+
+    !> H = N * ( Ms m ) on the GPU by FFT convolution, for the unit magnetization m; status 0 on success
+    subroutine cudaDemagConvApply( Mx, My, Mz, Hx, Hy, Hz, status )
+    real(SP),dimension(:),intent(in) :: Mx, My, Mz
+    real(SP),dimension(:),intent(inout) :: Hx, Hy, Hz
+    integer,intent(out) :: status
+
+    status = cu_demagconv_apply( Mx, My, Mz, Hx, Hy, Hz )
+    end subroutine cudaDemagConvApply
+
+    subroutine cudaDemagConvDestroy()
+    call cu_demagconv_destroy()
+    end subroutine cudaDemagConvDestroy
 
 
 

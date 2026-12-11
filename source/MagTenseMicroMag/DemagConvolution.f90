@@ -4,8 +4,8 @@ module DemagConvolution
     ! On a uniform grid of nx x ny x nz equal cells the averaged field in cell i is
     !     H_i = sum_j N(r_i - r_j) M_j,
     ! where N is the cell-averaged (Newell) tensor, which depends only on the offset r_i - r_j.
-    ! This sum is a convolution, so H = IFFT( FFT(N) * FFT(M) ) on a grid padded to twice the size
-    ! along each axis (the padding stops the periodic FFT from wrapping the field around).
+    ! This sum is a convolution, so H = IFFT( FFT(N) * FFT(M) ) on a grid padded to at least 2n-1
+    ! cells along each axis (the padding stops the periodic FFT from wrapping the field around).
     !
     ! Usage:
     !     call initDemagConvolution( plan, (/nx,ny,nz/), (/dx,dy,dz/) )   ! once
@@ -54,25 +54,28 @@ module DemagConvolution
 
         plan%n = n ! Store grid dimensions
 
-        !::Pad to 2n along each axis, so offsets from -(n-1) to n-1 fit without wrapping around.
-        !::An axis with a single cell only has offset 0 and needs no padding
-        plan%L = 2*n ! Determine padded FFT grid
-        where ( n == 1 ) plan%L = 1 ! if an axis contains only one cell, that axis does not need padding.
+        !::Pad to at least 2n-1 along each axis, so offsets from -(n-1) to n-1 fit without wrapping
+        !::around, and from there up to the next size that the FFT is fast for. This is 2n when n
+        !::is a product of small primes, and avoids the slow transforms of e.g. 2n = 2*127.
+        !::An axis with a single cell only has offset 0 and needs no padding (2n-1 = 1)
+        do i = 1, 3
+            plan%L(i) = fastFFTSize( 2*n(i) - 1 ) ! Determine padded FFT grid
+        enddo
 
         ! Allocate the six tensor arrays
         allocate( plan%Kxx(product(plan%L)), plan%Kxy(product(plan%L)), plan%Kxz(product(plan%L)) )
         allocate( plan%Kyy(product(plan%L)), plan%Kyz(product(plan%L)), plan%Kzz(product(plan%L)) )
 
         !::Fill the kernel. Padded index p = 0..L-1 holds offset p for p < n and offset p - L
-        !::(negative) for p > n, the usual wrap-around order of the FFT. Index p = n (offset +-n)
-        !::never couples two cells of the grid and is set to zero
+        !::(negative) for p > L - n, the usual wrap-around order of the FFT. The indices in between
+        !::(p = n for L = 2n) never couple two cells of the grid and are set to zero
         !$OMP PARALLEL DO PRIVATE(i,j,k,ind,o,N_out) COLLAPSE(3)
         do k = 0, plan%L(3)-1
             do j = 0, plan%L(2)-1
                 do i = 0, plan%L(1)-1
                     ind = 1 + i + plan%L(1) * ( j + plan%L(2) * k ) ! Convert the three-dimensional index to a linear index
                     o = (/ i, j, k /) ! Map FFT-grid indices to physical offsets
-                    where ( o > n ) o = o - plan%L
+                    where ( o > plan%L - n ) o = o - plan%L
                     if ( any( abs(o) >= n ) ) then
                         N_out = 0
                     else
@@ -193,6 +196,28 @@ module DemagConvolution
         enddo
 
     end subroutine unpad
+
+
+    ! Smallest integer >= m whose only prime factors are 2, 3, 5 and 7. FFTs of these sizes are
+    ! fast, in MKL and in cuFFT; a size with a large prime factor is several times slower
+    pure function fastFFTSize( m ) result( L )
+    integer,intent(in) :: m
+    integer :: L, r, p
+    integer,dimension(4),parameter :: primes = (/ 2, 3, 5, 7 /)
+
+        L = max( m, 1 )
+        do
+            r = L
+            do p = 1, 4
+                do while ( mod( r, primes(p) ) == 0 )
+                    r = r / primes(p)
+                enddo
+            enddo
+            if ( r == 1 ) exit
+            L = L + 1
+        enddo
+
+    end function fastFFTSize
 
 
     ! Stops with MKL's message if a DFTI call failed

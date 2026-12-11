@@ -67,7 +67,7 @@ jobs:
     - name: Install minimal packages in bash
       shell: bash -el {0}
       run: |
-        conda install cuda-nvcc libcusparse-dev libcublas-dev cuda-cudart-dev make vs2022_win-64 "dpcpp_win-64"
+        conda install cuda-nvcc libcusparse-dev libcublas-dev libcufft-dev cuda-cudart-dev make vs2022_win-64 "dpcpp_win-64"
 
     - name: Dir
       shell: bash -el {0}
