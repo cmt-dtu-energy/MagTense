@@ -131,7 +131,7 @@ module ODE_Solvers
         logical,intent(in),optional :: rksuite_verbose                 !>If .true., RKSuite will display diagnostic messages (default .false.)
         
         real,dimension(:),allocatable :: thres          !>arrays used by the initiater     
-        real,dimension(neq) :: y_last                   !>Array containing the solution in the last returned convergence timestep
+        real,dimension(:),allocatable :: y_last         !>Array containing the solution in the last returned convergence timestep (convergence test only)
         real,dimension(neq) :: y_step                   !>Array containing the solution in the current timestep
         real,dimension(neq) :: yderiv_step              !>Array containing dy/dt in the current timestep
         real,dimension(:),allocatable :: y_norm         !>Array of vector magnitudes used for normalising y_step. neq/3 = ntot
@@ -153,6 +153,10 @@ module ODE_Solvers
         character*(100) :: prog_str                 !>Variable holding the output string
         logical :: includeThermal                   !>Whether to normalise result and update thermal field after each timestep
         logical :: converged                        !>Whether the convergence test has been passed
+        logical :: convTest                         !>Whether the convergence test is done at all
+        logical :: interp                           !>Whether RKSuite interpolates to the output times
+        character(len=8) :: env_val                 !>Value of an environment variable
+        integer :: env_len, env_stat
         !integer,parameter :: n_write=100
         !Perform allocations. 
         allocate(thres(neq))
@@ -176,11 +180,26 @@ module ODE_Solvers
             message = .false.
         endif
         
-        !Call the setup function in order to initiate the solver    
-        call setup(  setup_comm, t(1), ystart, t(nt), tol, thres, method, task, errass, hstart, message)
+        !RKSuite steps to every output and convergence time exactly instead of stepping past it and
+        !interpolating back. The interpolant of the RK45 pair needs seven arrays of the size of the
+        !state, about 170 bytes per cell, while stepping to the times exactly only shortens the last
+        !step before each of them. MAGTENSE_RK_INTERP=1 brings the interpolation back.
+        interp = .false.
+        call get_environment_variable( 'MAGTENSE_RK_INTERP', env_val, length=env_len, status=env_stat )
+        if ( env_stat .eq. 0 .and. env_len .gt. 0 ) interp = ( env_val(1:1) .eq. '1' )
 
-        !Calculate the magnetization to use for the first convergence calculation
-        y_last = ystart
+        !Call the setup function in order to initiate the solver
+        call setup(  setup_comm, t(1), ystart, t(nt), tol, thres, method, task, errass, hstart, message, interpolation=interp )
+        !RKSuite keeps its own copy of the thresholds
+        deallocate(thres)
+
+        !Calculate the magnetization to use for the first convergence calculation. The convergence
+        !test is skipped for a thermal run, where the noise never settles
+        convTest = ( .not. includeThermal .and. conv_tol .gt. 0. )
+        if ( convTest ) then
+            allocate( y_last(neq) )
+            y_last = ystart
+        endif
         converged = .false.
         
         !Concertinate the t_out and t_conv arrays
@@ -275,7 +294,7 @@ module ODE_Solvers
             !largest change of any component between two convergence times is below conv_tol. This is what
             !makes a relaxation to equilibrium stop when it is done instead of running to the last output
             !time. It is skipped for a thermal run, where the noise never settles.
-            if ( .not. includeThermal .and. conv_tol .gt. 0. ) then
+            if ( convTest ) then
                 if ( any( t_conv .eq. t_comb_unique(i) ) ) then
                     conv_error = maxval(abs(y_step - y_last))
                     y_last = y_step
@@ -307,7 +326,7 @@ module ODE_Solvers
             endif
         enddo
         !Clean up
-        deallocate(thres)
+        if ( allocated(y_last) ) deallocate(y_last)
         deallocate(t_comb_unique, ind)
         call collect_garbage(setup_comm)
     
