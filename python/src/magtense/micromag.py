@@ -64,7 +64,11 @@ class MicromagProblem:
                magnitude than thres_value its set to zero.
         setTimeDis:
         dem_thres: Initial value of the demag threshold is zero, i.e. it is not used.
-        demag_approx:
+        demag_approx: How the demagnetization field is computed. None uses the dense tensor.
+               'convolution' uses an FFT convolution with the cell-averaged (Newell) demag tensor,
+               from its asymptotic expansion beyond about 10 cells (no loss of digits on large grids):
+               uniform grid only, no n_macro copies. Reduces memory usage and time.
+               With cuda=True the convolution runs on the GPU (cuFFT, single precision).
         exch_nval: Number of values in the exchange operator matrix.
         exch_nrow: Number of rows in the exchange operator matrix.
         exch_meth: Exchange operator of an unstructured grid ('tetrahedron', 'unstructuredPrisms').
@@ -404,7 +408,8 @@ class MicromagProblem:
         # MagTense the operator comes from outside and makes it skip the mesh analysis.
         self.grid_nnod = grid_nnod
         if grid_ele is None:
-            self.grid_ele = np.zeros(shape=(4, ntot), dtype=np.float64, order="F")
+            # One column instead of one per cell: the mesh is only read on a tetrahedral grid
+            self.grid_ele = np.zeros(shape=(4, 1), dtype=np.float64, order="F")
         else:
             self.grid_ele = np.asfortranarray(grid_ele, dtype=np.float64)
         if grid_nod is None:
@@ -692,26 +697,40 @@ class MicromagProblem:
             assert np.asarray(val).shape == (self.exch_nval,)
             self._exch_cols = np.asarray(val, dtype=np.int32, order="F")
 
+    # The per-cell arrays that only some grids or some terms of the problem use (grid_pts, grid_abc,
+    # K0_arr, CrysAxis) are stored as None until they are given. The properties return the
+    # documented default array, created on first access, and the solver is handed a one-row
+    # placeholder instead (see _optional_array), so that a feature that is not used costs no
+    # memory per cell: on a uniform grid these four are 264 bytes per cell.
+    def _optional_array(self, name: str, placeholder: np.ndarray) -> np.ndarray:
+        """The array stored under name, or the placeholder if it was never given or accessed."""
+        val = getattr(self, name)
+        return placeholder if val is None else val
+
     @property
     def grid_pts(self) -> list | np.ndarray | None:
+        if self._grid_pts is None:
+            self._grid_pts = np.zeros(shape=(self.ntot, 3), dtype=np.float64, order="F")
         return self._grid_pts
 
     @grid_pts.setter
     def grid_pts(self, val: list | np.ndarray | None) -> None:
         if val is None:
-            self._grid_pts = np.zeros(shape=(self.ntot, 3), dtype=np.float64, order="F")
+            self._grid_pts = None
         else:
             assert np.asarray(val).shape == (self.ntot, 3)
             self._grid_pts = np.asarray(val, dtype=np.float64, order="F")
 
     @property
     def grid_abc(self) -> list | np.ndarray | None:
+        if self._grid_abc is None:
+            self._grid_abc = np.zeros(shape=(self.ntot, 3), dtype=np.float64, order="F")
         return self._grid_abc
 
     @grid_abc.setter
     def grid_abc(self, val: list | np.ndarray | None) -> None:
         if val is None:
-            self._grid_abc = np.zeros(shape=(self.ntot, 3), dtype=np.float64, order="F")
+            self._grid_abc = None
 
         else:
             assert np.asarray(val).shape == (self.ntot, 3)
@@ -881,14 +900,14 @@ class MicromagProblem:
 
     @property
     def K0_arr(self) -> int | float | list | np.ndarray | None:
+        if self._K0_arr is None:
+            self._K0_arr = np.zeros(shape=(self.ntot, 6, 3), dtype=np.float64, order="F")
         return self._K0_arr
 
     @K0_arr.setter
     def K0_arr(self, val: np.ndarray | None) -> None:
         if val is None:
-            self._K0_arr = 0.0 + np.zeros(
-                shape=(self.ntot, 6, 3), dtype=np.float64, order="F"
-            )
+            self._K0_arr = None
 
         else:
             assert np.asarray(val).shape == (self.ntot, 6, 3)
@@ -896,17 +915,17 @@ class MicromagProblem:
 
     @property
     def CrysAxis(self) -> np.ndarray | None:
+        if self._CrysAxis is None:
+            self._CrysAxis = np.zeros(shape=(self.ntot, 3, 3), dtype=np.float64, order="F")
+            self._CrysAxis[:, 0, 0] = 1
+            self._CrysAxis[:, 1, 1] = 1
+            self._CrysAxis[:, 2, 2] = 1
         return self._CrysAxis
 
     @CrysAxis.setter
     def CrysAxis(self, val: np.ndarray | None) -> None:
         if val is None:
-            self._CrysAxis = 0.0 + np.zeros(
-                shape=(self.ntot, 3, 3), dtype=np.float64, order="F"
-            )
-            self._CrysAxis[:, 0, 0] = 1
-            self._CrysAxis[:, 1, 1] = 1
-            self._CrysAxis[:, 2, 2] = 1
+            self._CrysAxis = None
         else:
             assert np.asarray(val).shape == (self.ntot, 3, 3)
             self._CrysAxis = np.asarray(val, dtype=np.float64, order="F")
@@ -954,11 +973,14 @@ class MicromagProblem:
         self._m0[nonzero] /= norm[nonzero, np.newaxis]
 
     def _dmi_per_cell(self, val, name: str) -> np.ndarray:
-        """A DMI constant, given as one value or one value per cell, as an array per cell."""
+        """A DMI constant, given as one value or one value per cell, as an array of that size.
+
+        The solver takes either size, so a uniform constant is not expanded to one value per cell.
+        """
         arr = np.asarray(val, dtype=np.float64).ravel()
         if arr.size not in (1, self.ntot):
             raise ValueError(f"{name} must be one value or one value per cell ({self.ntot}), got {arr.size}")
-        return np.asfortranarray(np.broadcast_to(arr, (self.ntot,)).copy())
+        return np.asfortranarray(arr.copy())
 
     def set_sot_surface_current(self, J, n=(0.0, 0.0, 1.0), t_F=None, tol=1e-6) -> dict:
         """Spin-orbit torque from a heavy metal on one flat surface of the magnet: sets sot_J,
@@ -1049,9 +1071,10 @@ class MicromagProblem:
         return vol, np.where(at, h.prod() / h[axis], 0.0)
 
     def _sot_j_per_cell(self) -> np.ndarray:
-        """sot_J, given as one vector or one per cell (or None), as an array (ntot, 3)."""
+        """sot_J, given as one vector or one per cell, as an array (ntot, 3); one row of zeros,
+        which switches the term off, when it is None."""
         if self.sot_J is None:
-            return np.zeros((self.ntot, 3), dtype=np.float64, order="F")
+            return np.zeros((1, 3), dtype=np.float64, order="F")
         arr = np.asarray(self.sot_J, dtype=np.float64)
         if arr.size == 3:
             arr = np.tile(arr.reshape(1, 3), (self.ntot, 1))
@@ -1060,9 +1083,9 @@ class MicromagProblem:
         return np.asfortranarray(arr)
 
     def _sot_sigma_per_cell(self) -> np.ndarray:
-        """sot_sigma as an array (ntot, 3); zeros (sigma from sot_n x J) when it is None."""
+        """sot_sigma as an array (ntot, 3); one row of zeros (sigma from sot_n x J) when it is None."""
         if self.sot_sigma is None:
-            return np.zeros((self.ntot, 3), dtype=np.float64, order="F")
+            return np.zeros((1, 3), dtype=np.float64, order="F")
         arr = np.asarray(self.sot_sigma, dtype=np.float64)
         if arr.size == 3:
             arr = np.tile(arr.reshape(1, 3), (self.ntot, 1))
@@ -1080,9 +1103,10 @@ class MicromagProblem:
         return np.asfortranarray(arr)
 
     def _stt_j_per_cell(self) -> np.ndarray:
-        """stt_J, given as one vector or one per cell (or None), as an array (ntot, 3)."""
+        """stt_J, given as one vector or one per cell, as an array (ntot, 3); one row of zeros,
+        which switches the term off, when it is None."""
         if self.stt_J is None:
-            return np.zeros((self.ntot, 3), dtype=np.float64, order="F")
+            return np.zeros((1, 3), dtype=np.float64, order="F")
         arr = np.asarray(self.stt_J, dtype=np.float64)
         if arr.size == 3:
             arr = np.tile(arr.reshape(1, 3), (self.ntot, 1))
@@ -1101,9 +1125,10 @@ class MicromagProblem:
 
     def _slonc_args(self) -> dict:
         """The Slonczewski inputs as the keyword arguments of the Fortran interface: slonc_J as
-        an array (ntot,), slonc_fixed as (ntot, 3) and slonc_prof as (nt, 2)."""
+        an array (ntot,), slonc_fixed as (ntot, 3) and slonc_prof as (nt, 2). Without a current
+        (slonc_J is None) the term is off and one zero entry is passed for each of the first two."""
         if self.slonc_J is None:
-            j = np.zeros(self.ntot, dtype=np.float64)
+            j = np.zeros(1, dtype=np.float64)
         else:
             j = np.asarray(self.slonc_J, dtype=np.float64).ravel()
             if j.size == 1:
@@ -1111,7 +1136,7 @@ class MicromagProblem:
             if j.shape != (self.ntot,):
                 raise ValueError(f"slonc_J must be one value or {self.ntot} values, got {j.size}")
         if self.slonc_fixed is None:
-            p = np.zeros((self.ntot, 3), dtype=np.float64)
+            p = np.zeros((1, 3), dtype=np.float64)
         else:
             p = np.asarray(self.slonc_fixed, dtype=np.float64)
             if p.size == 3:
@@ -1140,6 +1165,7 @@ class MicromagProblem:
             "fft_thres": 3,
             "threshold_fraction": 4,
             "fft_threshold_fraction": 5,
+            "convolution": 6,
         }[val]
 
     @property
@@ -1477,8 +1503,8 @@ class MicromagProblem:
             k0=self.K0,
             k1=self.K1,
             k2=self.K2,
-            k0_arr=self.K0_arr,
-            crysaxis=self.CrysAxis,
+            k0_arr=self._optional_array("_K0_arr", np.zeros((1, 6, 3), order="F")),
+            crysaxis=self._optional_array("_CrysAxis", np.asfortranarray(np.eye(3)[np.newaxis])),
             gamma=self.gamma,
             alpha_mm=self.alpha_mm,
             temperature=self.T,
@@ -1506,7 +1532,7 @@ class MicromagProblem:
             nt_conv=self.nt_conv,
             t_conv=self.t_conv,
             conv_tol=self.conv_tol,
-            grid_pts=self.grid_pts,
+            grid_pts=self._optional_array("_grid_pts", np.zeros((1, 3), order="F")),
             grid_ele=self.grid_ele,
             grid_nod=self.grid_nod,
             grid_nnod=self.grid_nnod,
@@ -1515,7 +1541,7 @@ class MicromagProblem:
             exch_val=self.exch_val,
             exch_rows=self.exch_rows,
             exch_cols=self.exch_cols,
-            grid_abc=self.grid_abc,
+            grid_abc=self._optional_array("_grid_abc", np.zeros((1, 3), order="F")),
             n_ave=self.N_ave,
             cv=self.cv,
             usereturnhall=self.usereturnhall,
@@ -1662,8 +1688,8 @@ class MicromagProblem:
             k0=self.K0,
             k1=self.K1,
             k2=self.K2,
-            k0_arr=self.K0_arr,
-            crysaxis=self.CrysAxis,
+            k0_arr=self._optional_array("_K0_arr", np.zeros((1, 6, 3), order="F")),
+            crysaxis=self._optional_array("_CrysAxis", np.asfortranarray(np.eye(3)[np.newaxis])),
             gamma=self.gamma,
             alpha_mm=self.alpha_mm,
             temperature=self.T,
@@ -1691,7 +1717,7 @@ class MicromagProblem:
             nt_conv=self.nt_conv,
             t_conv=self.t_conv,
             conv_tol=self.conv_tol,
-            grid_pts=self.grid_pts,
+            grid_pts=self._optional_array("_grid_pts", np.zeros((1, 3), order="F")),
             grid_ele=self.grid_ele,
             grid_nod=self.grid_nod,
             grid_nnod=self.grid_nnod,
@@ -1700,7 +1726,7 @@ class MicromagProblem:
             exch_val=self.exch_val,
             exch_rows=self.exch_rows,
             exch_cols=self.exch_cols,
-            grid_abc=self.grid_abc,
+            grid_abc=self._optional_array("_grid_abc", np.zeros((1, 3), order="F")),
             n_ave=self.N_ave,
             cv=self.cv,
             usereturnhall=self.usereturnhall,
@@ -1897,8 +1923,8 @@ class MicromagProblem:
             k0=self.K0,
             k1=self.K1,
             k2=self.K2,
-            k0_arr=self.K0_arr,
-            crysaxis=self.CrysAxis,
+            k0_arr=self._optional_array("_K0_arr", np.zeros((1, 6, 3), order="F")),
+            crysaxis=self._optional_array("_CrysAxis", np.asfortranarray(np.eye(3)[np.newaxis])),
             gamma=self.gamma,
             alpha_mm=self.alpha_mm,
             temperature=self.T,
@@ -1926,7 +1952,7 @@ class MicromagProblem:
             nt_conv=self.nt_conv,
             t_conv=self.t_conv,
             conv_tol=self.conv_tol,
-            grid_pts=self.grid_pts,
+            grid_pts=self._optional_array("_grid_pts", np.zeros((1, 3), order="F")),
             grid_ele=self.grid_ele,
             grid_nod=self.grid_nod,
             grid_nnod=self.grid_nnod,
@@ -1935,7 +1961,7 @@ class MicromagProblem:
             exch_val=self.exch_val,
             exch_rows=self.exch_rows,
             exch_cols=self.exch_cols,
-            grid_abc=self.grid_abc,
+            grid_abc=self._optional_array("_grid_abc", np.zeros((1, 3), order="F")),
             n_ave=self.N_ave,
             cv=self.cv,
             usereturnhall=self.usereturnhall,

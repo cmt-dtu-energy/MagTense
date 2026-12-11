@@ -536,7 +536,8 @@ module FortranToPythonIO
         sot_J, sot_theta, sot_xi, sot_tF, sot_n, sot_nt, sot_profile, sot_sigma, &
         stt_J, stt_P, stt_beta, stt_nt, stt_profile, &
         slonc_J, slonc_fixed, slonc_P, slonc_lambda, slonc_epsp, slonc_d, slonc_nt, slonc_prof, &
-        E_out, n_feval, min_iter, min_torque, min_status, min_eig, Hext_acc )
+        E_out, n_feval, min_iter, min_torque, min_status, min_eig, Hext_acc, &
+        n_pts, n_abc, n_ele, n_k0arr, n_crys, n_dmi, n_dmib, n_sot, n_sots, n_stt, n_slonc, n_sloncf )
 
         !nt_Hext is the number of rows in the Hext array; nt_Hext_out is the third extent of the
         !returned M and H arrays. There used to be a third, n_Hext, which was accepted and declared
@@ -562,10 +563,15 @@ module FortranToPythonIO
         !> Stall exit of the minimizer and the field-step cap after a field accepted while stuck
         integer(4),intent(in) :: min_stall_window, min_precond
         real(8),intent(in) :: min_stall_mult, min_stall_dH_factor
-        real(8),dimension(ntot,3),intent(in) :: grid_pts
-        integer(4),dimension(4,ntot),intent(in) :: grid_ele
+        !The arrays below are only needed for some grids or some terms of the problem. Each has its
+        !own number of rows, which f2py takes from the array that is passed: ntot rows when the
+        !array is in use and one row otherwise, so that an unused feature costs no memory per cell.
+        integer(4),intent(in) :: n_pts, n_abc, n_ele, n_k0arr, n_crys, n_dmi, n_dmib, n_sot, n_sots, n_stt, n_slonc, n_sloncf
+        real(8),dimension(n_pts,3),intent(in) :: grid_pts
+        integer(4),dimension(4,n_ele),intent(in) :: grid_ele
         real(8),dimension(grid_nnod,3),intent(in) :: grid_nod
-        real(8),dimension(ntot, 3),intent(in) :: grid_abc, u_ea
+        real(8),dimension(n_abc, 3),intent(in) :: grid_abc
+        real(8),dimension(ntot, 3),intent(in) :: u_ea
         real(8),dimension(nt_Hext, 4),intent(in) :: Hext
         real(8),dimension(3*ntot),intent(in) :: m0
         real(8),dimension(nt_alpha,2),intent(in) :: alphat
@@ -584,36 +590,36 @@ module FortranToPythonIO
         integer(4),dimension(ntot),intent(in) :: phase_id
         real(8),dimension(n_phase,n_phase),intent(in) :: A_int
         !> Interfacial DMI: constant per cell [J/m^2] (all 0 disables it) and interface normal, see MicroMagProblem
-        real(8),dimension(ntot),intent(in) :: dmi_D
+        real(8),dimension(n_dmi),intent(in) :: dmi_D
         real(8),dimension(3),intent(in) :: dmi_n
         !> Bulk DMI constant per cell [J/m^2], energy density dmi_D_bulk m . curl m (all 0 disables it)
-        real(8),dimension(ntot),intent(in) :: dmi_D_bulk
+        real(8),dimension(n_dmib),intent(in) :: dmi_D_bulk
         !> Spin-orbit torque, see MicroMagProblem: current density in the heavy metal next to each
         !> cell [A/m^2], spin Hall angle, field-like fraction, layer thickness [m], normal from the
         !> heavy metal into the ferromagnet, and the time profile (time [s], factor on J)
         integer(4),intent(in) :: sot_nt
-        real(8),dimension(ntot,3),intent(in) :: sot_J
+        real(8),dimension(n_sot,3),intent(in) :: sot_J
         real(8),intent(in) :: sot_theta, sot_xi, sot_tF
         real(8),dimension(3),intent(in) :: sot_n
         real(8),dimension(sot_nt,2),intent(in) :: sot_profile
         !> optional polarisation per cell; all zero: sigma = sot_n x J / |J|
-        real(8),dimension(ntot,3),intent(in) :: sot_sigma
+        real(8),dimension(n_sots,3),intent(in) :: sot_sigma
         !> Zhang-Li spin-transfer torque: current density in each cell [A/m^2], polarization,
         !> non-adiabaticity and the time profile (time, factor) of the current
         integer(4),intent(in) :: stt_nt
-        real(8),dimension(ntot,3),intent(in) :: stt_J
+        real(8),dimension(n_stt,3),intent(in) :: stt_J
         real(8),intent(in) :: stt_P, stt_beta
         real(8),dimension(stt_nt,2),intent(in) :: stt_profile
         !> Slonczewski spin-transfer torque: current density through each cell [A/m^2], fixed-layer
         !> direction per cell, polarization, Lambda, eps', free layer thickness [m] and the time
         !> profile (time, factor) of the current
         integer(4),intent(in) :: slonc_nt
-        real(8),dimension(ntot),intent(in) :: slonc_J
-        real(8),dimension(ntot,3),intent(in) :: slonc_fixed
+        real(8),dimension(n_slonc),intent(in) :: slonc_J
+        real(8),dimension(n_sloncf,3),intent(in) :: slonc_fixed
         real(8),intent(in) :: slonc_P, slonc_lambda, slonc_epsp, slonc_d
         real(8),dimension(slonc_nt,2),intent(in) :: slonc_prof
-        real(8),dimension(ntot,6,3),intent(in) :: K0_arr
-        real(8),dimension(ntot,3,3),intent(in):: CrysAxis
+        real(8),dimension(n_k0arr,6,3),intent(in) :: K0_arr
+        real(8),dimension(n_crys,3,3),intent(in):: CrysAxis
         character*256,intent(in) :: N_file_in, N_file_out
 		real(8), intent(in) :: CV, exch_weigh
 
@@ -674,8 +680,8 @@ module FortranToPythonIO
         type(auxInit_t) :: auxInit_local
 
 #if USE_MICROMAG
-        type(MicroMagProblem) :: problem
-        type(MicroMagSolution) :: solution
+        type(MicroMagProblem),target :: problem
+        type(MicroMagSolution),target :: solution
 
 
 
@@ -704,30 +710,47 @@ module FortranToPythonIO
             use_cdfmm, cdfmm_order, cdfmm_depth, cdfmm_basis, cdfmm_precision, &
             useDemag, rng_seed)
 
+        !The per-cell inputs of the optional terms are stored only when they are not all zero. The
+        !solver takes an array that is not allocated as the term being switched off (setupSOT,
+        !setupSlonc, ComputeSTTOperator, expandDMIConstant), so nothing is held per cell for a term
+        !that is not used. The DMI constants are one value or one value per cell.
         if ( allocated(problem%dmi_D) ) deallocate( problem%dmi_D )
         if ( allocated(problem%dmi_D_bulk) ) deallocate( problem%dmi_D_bulk )
-        allocate( problem%dmi_D(ntot), problem%dmi_D_bulk(ntot) )
-        problem%dmi_D = dmi_D
+        if ( any( dmi_D .ne. 0 ) ) then
+            allocate( problem%dmi_D(n_dmi) )
+            problem%dmi_D = dmi_D
+        endif
         problem%dmi_n = dmi_n
-        problem%dmi_D_bulk = dmi_D_bulk
+        if ( any( dmi_D_bulk .ne. 0 ) ) then
+            allocate( problem%dmi_D_bulk(n_dmib) )
+            problem%dmi_D_bulk = dmi_D_bulk
+        endif
 
         if ( allocated(problem%sot_J) ) deallocate( problem%sot_J )
         if ( allocated(problem%sot_profile) ) deallocate( problem%sot_profile )
-        allocate( problem%sot_J(ntot,3), problem%sot_profile(sot_nt,2) )
-        problem%sot_J = sot_J
+        allocate( problem%sot_profile(sot_nt,2) )
+        if ( any( sot_J .ne. 0 ) ) then
+            allocate( problem%sot_J(n_sot,3) )
+            problem%sot_J = sot_J
+        endif
         problem%sot_profile = sot_profile
         problem%sot_theta = sot_theta
         problem%sot_xi = sot_xi
         problem%sot_tF = sot_tF
         problem%sot_n = sot_n
         if ( allocated(problem%sot_sigma) ) deallocate( problem%sot_sigma )
-        allocate( problem%sot_sigma(ntot,3) )
-        problem%sot_sigma = sot_sigma
+        if ( any( sot_sigma .ne. 0 ) ) then
+            allocate( problem%sot_sigma(n_sots,3) )
+            problem%sot_sigma = sot_sigma
+        endif
 
         if ( allocated(problem%stt_J) ) deallocate( problem%stt_J )
         if ( allocated(problem%stt_profile) ) deallocate( problem%stt_profile )
-        allocate( problem%stt_J(ntot,3), problem%stt_profile(stt_nt,2) )
-        problem%stt_J = stt_J
+        allocate( problem%stt_profile(stt_nt,2) )
+        if ( any( stt_J .ne. 0 ) ) then
+            allocate( problem%stt_J(n_stt,3) )
+            problem%stt_J = stt_J
+        endif
         problem%stt_profile = stt_profile
         problem%stt_P = stt_P
         problem%stt_beta = stt_beta
@@ -735,9 +758,12 @@ module FortranToPythonIO
         if ( allocated(problem%slonc_J) ) deallocate( problem%slonc_J )
         if ( allocated(problem%slonc_fixed) ) deallocate( problem%slonc_fixed )
         if ( allocated(problem%slonc_prof) ) deallocate( problem%slonc_prof )
-        allocate( problem%slonc_J(ntot), problem%slonc_fixed(ntot,3), problem%slonc_prof(slonc_nt,2) )
-        problem%slonc_J = slonc_J
-        problem%slonc_fixed = slonc_fixed
+        allocate( problem%slonc_prof(slonc_nt,2) )
+        if ( any( slonc_J .ne. 0 ) ) then
+            allocate( problem%slonc_J(n_slonc), problem%slonc_fixed(n_sloncf,3) )
+            problem%slonc_J = slonc_J
+            problem%slonc_fixed = slonc_fixed
+        endif
         problem%slonc_prof = slonc_prof
         problem%slonc_P = slonc_P
         problem%slonc_lambda = slonc_lambda

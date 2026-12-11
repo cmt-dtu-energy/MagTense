@@ -595,7 +595,7 @@ end subroutine method_const
 !endb!
 !startc!
 subroutine setup_r1(comm,t_start,y_start,t_end,tolerance,thresholds, &
-                    method,task,error_assess,h_start,message)
+                    method,task,error_assess,h_start,message,interpolation)
 !
 ! Part of rksuite_90 v1.0 (Aug 1994)
 !         software for initial value problems in ODEs
@@ -612,6 +612,10 @@ type(rk_comm_real_1d) :: comm
 real(kind=wp), intent(in), optional :: h_start                       !indep!
 logical, intent(in), optional :: error_assess, message
 character(len=*), intent(in), optional :: task, method
+!MagTense addition: interpolation = .false. makes RANGE_INTEGRATE step to every T_WANT exactly, as
+!it does for METHOD = 'H', instead of stepping past it and interpolating. For METHOD = 'M' this
+!saves the interpolation storage P, YTEMP and XSTAGE, seven arrays of the size of Y.
+logical, intent(in), optional :: interpolation
 !
 character(len=*), parameter :: srname="SETUP"
 !
@@ -729,6 +733,9 @@ body: do
         comm%last_stage, comm%max_stiff_iters, comm%no_of_ge_steps, comm%fsal,&
         cdiff)
 !
+   if (present(interpolation)) then
+      if (.not.interpolation) comm%intrp_able = .false.
+   end if
    tr_dim_of_stages = maxval(comm%ptr(2:comm%no_of_stages))
    comm%toosml = comm%round_off/cdiff
 !

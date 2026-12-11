@@ -57,7 +57,6 @@ module ODE_Solvers
         logical :: includeThermal
         
         integer :: neq, nt, nt_conv
-        real, allocatable, dimension(:,:) :: yderiv_out         !>The derivative of y_i wrt t at each time step
     
         !find the no. of equations and the no. of requested timesteps
         ode_last_converged = .false.
@@ -75,16 +74,9 @@ module ODE_Solvers
         !Call the solver
         if ( solver_flag .eq. useCVODEFalse ) then
 
-            !Allocate the derivative output array
-            allocate(yderiv_out(neq, nt))
-            yderiv_out(:,:) = 0
-
             !Call the solver
-            call MagTense_ODE_RKSuite( fct, neq, t, nt, y0, t_out, y_out, yderiv_out, includeThermal, fct_thermal, callback, callback_display, tol, thres_value, nt_conv, t_conv, conv_tol, rksuite_verbose )
+            call MagTense_ODE_RKSuite( fct, neq, t, nt, y0, t_out, y_out, includeThermal, fct_thermal, callback, callback_display, tol, thres_value, nt_conv, t_conv, conv_tol, rksuite_verbose )
             
-            !clean-up
-            deallocate(yderiv_out)
-
         else if ( solver_flag .eq. useCVODETrue ) then
 #if USE_CVODE
             !Do the magic for CVODE
@@ -118,10 +110,9 @@ module ODE_Solvers
     !> @param[in] ystart, the initial condition of the y-vector (size neq)
     !> @param[inout] t_out output array with the times at which y_i are found
     !> @param[inout] y_out output array with the y_i values
-    !> @param[inut] yderiv_out output array with dy_i/dt at each time
     !> @param[in] callback procedure pointer to callback to Matlab for progress updates
     !---------------------------------------------------------------------------
-    subroutine MagTense_ODE_RKSuite( fct, neq, t, nt, ystart,  t_out, y_out, yderiv_out, includeThermal, fct_thermal, callback, callback_display, tol, thres_value, nt_conv, t_conv, conv_tol, rksuite_verbose )
+    subroutine MagTense_ODE_RKSuite( fct, neq, t, nt, ystart,  t_out, y_out, includeThermal, fct_thermal, callback, callback_display, tol, thres_value, nt_conv, t_conv, conv_tol, rksuite_verbose )
         
         !======= Declarations =========
         procedure(dydt_fct), pointer :: fct                  !>Input function pointer for the function to be integrated
@@ -131,7 +122,6 @@ module ODE_Solvers
         real,dimension(neq),intent(in) :: ystart             !>Input initial conditions (y at t=0), size neq
         real,dimension(nt),intent(inout) :: t_out            !>Array for the actual time values where the solution was found
         real,dimension(neq,nt),intent(inout) :: y_out        !>Array returning the solution at the times in t_out
-        real,dimension(neq,nt),intent(inout) :: yderiv_out   !>Array returning dy/dt at the times in t_out
         procedure(callback_fct), pointer :: callback         !>Callback function
         integer,intent(in) :: callback_display               !>Sets at what time index values Fortran displays the results in Matlab
         real,intent(in) :: tol                               !>Relative tolerance
@@ -141,7 +131,7 @@ module ODE_Solvers
         logical,intent(in),optional :: rksuite_verbose                 !>If .true., RKSuite will display diagnostic messages (default .false.)
         
         real,dimension(:),allocatable :: thres          !>arrays used by the initiater     
-        real,dimension(neq) :: y_last                   !>Array containing the solution in the last returned convergence timestep
+        real,dimension(:),allocatable :: y_last         !>Array containing the solution in the last returned convergence timestep (convergence test only)
         real,dimension(neq) :: y_step                   !>Array containing the solution in the current timestep
         real,dimension(neq) :: yderiv_step              !>Array containing dy/dt in the current timestep
         real,dimension(:),allocatable :: y_norm         !>Array of vector magnitudes used for normalising y_step. neq/3 = ntot
@@ -163,6 +153,10 @@ module ODE_Solvers
         character*(100) :: prog_str                 !>Variable holding the output string
         logical :: includeThermal                   !>Whether to normalise result and update thermal field after each timestep
         logical :: converged                        !>Whether the convergence test has been passed
+        logical :: convTest                         !>Whether the convergence test is done at all
+        logical :: interp                           !>Whether RKSuite interpolates to the output times
+        character(len=8) :: env_val                 !>Value of an environment variable
+        integer :: env_len, env_stat
         !integer,parameter :: n_write=100
         !Perform allocations. 
         allocate(thres(neq))
@@ -186,11 +180,26 @@ module ODE_Solvers
             message = .false.
         endif
         
-        !Call the setup function in order to initiate the solver    
-        call setup(  setup_comm, t(1), ystart, t(nt), tol, thres, method, task, errass, hstart, message)
+        !RKSuite steps to every output and convergence time exactly instead of stepping past it and
+        !interpolating back. The interpolant of the RK45 pair needs seven arrays of the size of the
+        !state, about 170 bytes per cell, while stepping to the times exactly only shortens the last
+        !step before each of them. MAGTENSE_RK_INTERP=1 brings the interpolation back.
+        interp = .false.
+        call get_environment_variable( 'MAGTENSE_RK_INTERP', env_val, length=env_len, status=env_stat )
+        if ( env_stat .eq. 0 .and. env_len .gt. 0 ) interp = ( env_val(1:1) .eq. '1' )
 
-        !Calculate the magnetization to use for the first convergence calculation
-        y_last = ystart
+        !Call the setup function in order to initiate the solver
+        call setup(  setup_comm, t(1), ystart, t(nt), tol, thres, method, task, errass, hstart, message, interpolation=interp )
+        !RKSuite keeps its own copy of the thresholds
+        deallocate(thres)
+
+        !Calculate the magnetization to use for the first convergence calculation. The convergence
+        !test is skipped for a thermal run, where the noise never settles
+        convTest = ( .not. includeThermal .and. conv_tol .gt. 0. )
+        if ( convTest ) then
+            allocate( y_last(neq) )
+            y_last = ystart
+        endif
         converged = .false.
         
         !Concertinate the t_out and t_conv arrays
@@ -285,7 +294,7 @@ module ODE_Solvers
             !largest change of any component between two convergence times is below conv_tol. This is what
             !makes a relaxation to equilibrium stop when it is done instead of running to the last output
             !time. It is skipped for a thermal run, where the noise never settles.
-            if ( .not. includeThermal .and. conv_tol .gt. 0. ) then
+            if ( convTest ) then
                 if ( any( t_conv .eq. t_comb_unique(i) ) ) then
                     conv_error = maxval(abs(y_step - y_last))
                     y_last = y_step
@@ -298,7 +307,6 @@ module ODE_Solvers
             !t_conv adds times that are not in t.
             if ( any( t .eq. t_comb_unique(i) ) ) then
                 y_out(:,k) = y_step
-                yderiv_out(:,k) = yderiv_step
                 t_out(k) = t_step
                 k = k+1
             endif
@@ -308,7 +316,6 @@ module ODE_Solvers
                 !the callers read as the final state - is always filled
                 do while ( k .le. nt )
                     y_out(:,k) = y_step
-                    yderiv_out(:,k) = yderiv_step
                     t_out(k) = t(k)
                     k = k + 1
                 enddo
@@ -319,7 +326,7 @@ module ODE_Solvers
             endif
         enddo
         !Clean up
-        deallocate(thres)
+        if ( allocated(y_last) ) deallocate(y_last)
         deallocate(t_comb_unique, ind)
         call collect_garbage(setup_comm)
     

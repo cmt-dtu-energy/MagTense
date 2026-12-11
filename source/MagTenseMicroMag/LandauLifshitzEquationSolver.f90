@@ -20,6 +20,7 @@
     use UTIL_CALL
     use UTIL_MICROMAG
     use DemagAuxFunctions
+    use DemagConvolution
     use DemagFieldGetSolution
     use TileTetrahedronPairTensor
     use FortranCuda
@@ -38,13 +39,17 @@
     implicit none          
 
     !>Module variables
-    type(MicroMagSolution) :: gb_solution
-    type(MicroMagProblem) :: gb_problem
+    !>The problem and the solution of the solve in progress. They point at the structures of the
+    !>caller for the duration of SolveLandauLifshitzEquation, which works on them in place: a
+    !>private copy held every per-cell array of the problem a second time.
+    type(MicroMagSolution),pointer :: gb_solution => null()
+    type(MicroMagProblem),pointer :: gb_problem => null()
     
     real(DP),dimension(:),allocatable :: crossX,crossY,crossZ   !>Cross product terms
     real(DP),dimension(:),allocatable :: HeffX,HeffY,HeffZ      !>Effective fields
     real(DP),dimension(:),allocatable :: HeffX2,HeffY2,HeffZ2      !>Effective fields
     real(DP),dimension(:),allocatable :: gb_cellVol             !>Cell volumes [m^3], filled on first use by computeEnergies
+    type(DemagConvolutionPlan) :: gb_demagConv                  !>FFT kernel of the demag convolution (DemagApproximationConvolution only)
     integer :: n_feval_count = 0                                !>Effective-field evaluations since the last reset (see relaxAtField)
     !>History of the secant predictor (min_predictor): the two most recent converged equilibria and
     !>the applied fields they were found at. pred_n counts how many of the two slots are filled.
@@ -63,6 +68,7 @@
     real(DP),dimension(3) :: gb_abort_ref = 0.0_DP
     logical :: gb_exch_gpu = .false.                            !>The exchange field is computed on the GPU (see initExchangeGpu)
     logical :: gb_dmi_gpu = .false.                             !>The DMI field is added on the GPU with the exchange field
+    logical :: gb_demag_gpu = .false.                           !>The FFT demag convolution is computed on the GPU (see initDemagConvKernel)
     integer,parameter :: par_grain = 16384                      !>Cells per task of the taskloops over the cells (see computeHeff)
     real(DP),dimension(:),allocatable :: gb_exch_diag           !>Diagonal of the exchange operator A_exch, read once for the minimizer's preconditioner
     !>The Zhang-Li operator A_stt as 1-based CSR (row pointers, columns, values), for the fused
@@ -70,9 +76,9 @@
     integer,dimension(:),allocatable :: gb_stt_ptr, gb_stt_col
     real(DP),dimension(:),allocatable :: gb_stt_val
 
-    private :: gb_solution,gb_problem,crossX,crossY,crossZ,HeffX,HeffY,HeffZ,HeffX2,HeffY2,HeffZ2,gb_cellVol,n_feval_count
+    private :: gb_solution,gb_problem,crossX,crossY,crossZ,HeffX,HeffY,HeffZ,HeffX2,HeffY2,HeffZ2,gb_cellVol,gb_demagConv,n_feval_count
     private :: pred_m1,pred_m2,pred_H1,pred_H2,pred_n,pred_tau,pred_u,pred_ratio_max,pred_dm_max
-    private :: gb_metric_w,gb_abort_dM,gb_abort_ref,gb_exch_gpu,gb_dmi_gpu,par_grain,gb_exch_diag
+    private :: gb_metric_w,gb_abort_dM,gb_abort_ref,gb_exch_gpu,gb_dmi_gpu,gb_demag_gpu,par_grain,gb_exch_diag
     private :: gb_stt_ptr,gb_stt_col,gb_stt_val
 
     contains
@@ -85,15 +91,15 @@
     !>-----------------------------------------
     subroutine SolveLandauLifshitzEquation( prob, sol )
     !DEC$ ATTRIBUTES ALIAS:"solvelandaulifshitzequation_" :: SolveLandauLifshitzEquation
-    type(MicroMagProblem),intent(inout) :: prob          !> The problem data structure
-    type(MicroMagSolution),intent(inout) :: sol          !> The solution data structure
+    type(MicroMagProblem),intent(inout),target :: prob   !> The problem data structure
+    type(MicroMagSolution),intent(inout),target :: sol   !> The solution data structure
     type(MicroMagGridInfo) :: gridinfo                   !> The grid information structure
     integer :: ntot,i,j,k,ind,nt,nt_Hext,stat            !> total no. of tiles (Note from F. Durhuus: n_Hext would make more sense than nt_Hext)
     integer :: n_reject_max
     procedure(dydt_fct), pointer :: fct                  !> Input function pointer for the function to be integrated
     procedure(no_argument_fct), pointer :: fct_thermal   !> Function pointer for the function that updates the stochastic thermal field
     procedure(callback_fct),pointer :: cb_fct            !> Callback function for displaying progress
-    real(DP),dimension(:,:,:),allocatable :: M_out       !> Internal buffer for the solution (M) on the form (3*ntot,nt)
+    real(DP),dimension(:,:,:),allocatable :: M_out       !> Internal buffer for the solution (M) of the applied field being relaxed, on the form (3*ntot,nt,1)
     real(DP) :: A0_max
     real(DP) :: t_step, gamma, kB, alphaLL               !> Parameters needed for thermal factor
     real(DP),dimension(:),allocatable :: volCells        !> Cell volumes
@@ -118,14 +124,19 @@
     write(prog_str,'(A37, A8, A12)') 'MagTense version 3.0.1, compiled on: ', __TIME__, __DATE__ 
     call displayGUIMessage( trim(prog_str) ) 
     
-    !Save internal representation of the problem and the solution
-    gb_solution = sol
-    gb_problem = prob
+    !The module works on the problem and the solution of the caller in place
+    gb_solution => sol
+    gb_problem => prob
 
     !A solve stopped by abortMagTense returns to MATLAB without reaching the deallocations at the
     !end of this routine, so release any module work arrays it left behind before starting
     if ( allocated(crossX) ) deallocate( crossX, crossY, crossZ, HeffX, HeffY, HeffZ, HeffX2, HeffY2, HeffZ2 )
     if ( allocated(gb_cellVol) ) deallocate( gb_cellVol )
+    call freeDemagConvolution( gb_demagConv ) ! edit by Juliane, jbjbu@dtu.dk
+#if USE_CUDA
+    if ( gb_demag_gpu ) call cudaDemagConvDestroy()
+#endif
+    gb_demag_gpu = .false.
 
     !Calculate the local scaled coefficients for the LLG equation
     !"J" : exchange term
@@ -209,7 +220,10 @@
             call displayGUIMessage( 'Copying to CUDA' ) 
 #if USE_CUDA
             !Initialize the Cuda arrays and load the demag tensors into the GPU memory
-            if ( ( gb_problem%demag_approximation .eq. DemagApproximationThreshold ) .or. ( gb_problem%demag_approximation .eq. DemagApproximationThresholdFraction ) ) then
+            if ( gb_problem%demag_approximation .eq. DemagApproximationConvolution ) then
+                !The FFT convolution has no matrices; its kernel went to the GPU in initDemagConvKernel
+                continue
+            elseif ( ( gb_problem%demag_approximation .eq. DemagApproximationThreshold ) .or. ( gb_problem%demag_approximation .eq. DemagApproximationThresholdFraction ) ) then
                 !If the matrices are sparse
                 call displayGUIMessage( 'Initializing sparse matrices on CUDA' )
                 call cudaInit_sparse( gb_problem%K_s )        
@@ -402,7 +416,9 @@
         gb_problem%Tfact = 0
     end if
 
-    allocate(M_out(3*ntot,nt,nt_Hext))   
+    !One slot: the field loops move the result of each applied field into gb_solution%M_out before
+    !the next field is relaxed, so a slot per field would only hold every saved state a second time
+    allocate(M_out(3*ntot,nt,1))
     allocate(gb_solution%M_out(size(gb_problem%t),ntot,nt_Hext,3))
     !Zero the returned arrays rather than relying on the solve loop to fill them. With
     !dummy_run set that loop is skipped entirely and these were copied out to the caller as
@@ -526,17 +542,21 @@
     if ( allocated(gb_metric_w) ) deallocate( gb_metric_w )
     gb_abort_dM = 0.0_DP
 
+    !The FFT kernel of the demag convolution, if one was built
+    call freeDemagConvolution( gb_demagConv ) ! edit by Juliane, jbjbu@dtu.dk
+
     #if USE_CUDA
       if ( gb_problem%useCuda .eq. useCudaTrue ) then
           call cudaDestroy()
       endif
       if ( gb_exch_gpu ) call cudaExchangeDestroy()
+      if ( gb_demag_gpu ) call cudaDemagConvDestroy()
     #endif
+    gb_demag_gpu = .false.
     gb_exch_gpu = .false.
     gb_dmi_gpu = .false.
-    !Return the correct state
-    sol = gb_solution
-    prob = gb_problem    
+    !sol and prob hold the final state already; the module must not reach them after the return
+    nullify( gb_solution, gb_problem )
 
 
     call trace%end( "SolveLandauLifshitzEquation", itimer=itimer, verbose=1 )
@@ -570,16 +590,16 @@
           ! With m0 as initial condition, integrate from t(1) to t(nt) with effective field updated at each time coordinate t, then store result in t_out and M_out.
           ! t_conv is time coordinates where convergence is tested when computing equilibrium structure (explicit solver rather than dynamic). Also included in t_out.
           ! When thermal noise is included (includeThermal = .true.) the magnetisation is normalised each timestep to prevent thermal drift
-          call relaxAtField( fct, fct_thermal, cb_fct, M_out(:,:,i), ntot, nt, i )
+          call relaxAtField( fct, fct_thermal, cb_fct, M_out(:,:,1), ntot, nt, i )
 
           !The initial state of the next solution is the previous solution result
-          gb_problem%m0 = M_out(:,nt,i)
-          call predictorRecord( gb_problem%Hext(i,2:4), M_out(:,nt,i), gb_solution%min_status(i), ntot )
+          gb_problem%m0 = M_out(:,nt,1)
+          call predictorRecord( gb_problem%Hext(i,2:4), M_out(:,nt,1), gb_solution%min_status(i), ntot )
 
           !Store the solution
-          gb_solution%M_out(:,:,i,1) =  transpose( M_out(1:ntot,:,i) )
-          gb_solution%M_out(:,:,i,2) =  transpose( M_out((ntot+1):2*ntot,:,i) )
-          gb_solution%M_out(:,:,i,3) =  transpose( M_out((2*ntot+1):3*ntot,:,i)  )
+          gb_solution%M_out(:,:,i,1) =  transpose( M_out(1:ntot,:,1) )
+          gb_solution%M_out(:,:,i,2) =  transpose( M_out((ntot+1):2*ntot,:,1) )
+          gb_solution%M_out(:,:,i,3) =  transpose( M_out((2*ntot+1):3*ntot,:,1)  )
 
           call StoreHeffComponents ( gb_problem, gb_solution )
       enddo
@@ -691,14 +711,14 @@
       call displayGUIMessage( trim(prog_str) )
 
       call predictorReset()
-      call relaxAtField( fct, fct_thermal, cb_fct, M_out(:,:,i_acc), ntot, nt, i_acc )
+      call relaxAtField( fct, fct_thermal, cb_fct, M_out(:,:,1), ntot, nt, i_acc )
 
-      m_accepted = M_out(:,nt,i_acc)
+      m_accepted = M_out(:,nt,1)
       gb_problem%m0 = m_accepted
       call predictorRecord( H_current, m_accepted, gb_solution%min_status(i_acc), ntot )
-      gb_solution%M_out(:,:,i_acc,1) =  transpose( M_out(1:ntot,:,i_acc) )
-      gb_solution%M_out(:,:,i_acc,2) =  transpose( M_out((ntot+1):2*ntot,:,i_acc) )
-      gb_solution%M_out(:,:,i_acc,3) =  transpose( M_out((2*ntot+1):3*ntot,:,i_acc)  )
+      gb_solution%M_out(:,:,i_acc,1) =  transpose( M_out(1:ntot,:,1) )
+      gb_solution%M_out(:,:,i_acc,2) =  transpose( M_out((ntot+1):2*ntot,:,1) )
+      gb_solution%M_out(:,:,i_acc,3) =  transpose( M_out((2*ntot+1):3*ntot,:,1)  )
       call StoreHeffComponents ( gb_problem, gb_solution )
 
       n_reject = 0
@@ -773,10 +793,10 @@
               gb_abort_dM = 0.0_DP
           endif
 
-          call relaxAtField( fct, fct_thermal, cb_fct, M_out(:,:,i_trial), ntot, nt, i_trial )
+          call relaxAtField( fct, fct_thermal, cb_fct, M_out(:,:,1), ntot, nt, i_trial )
           gb_abort_dM = 0.0_DP
 
-          m_trial = M_out(:,nt,i_trial)
+          m_trial = M_out(:,nt,1)
           dM = adaptiveStepMetric(m_before, m_trial, ntot)
 
           m_parallel_before = meanMagnetisationAlongField(m_before, ntot, H_dir)
@@ -864,9 +884,9 @@
           gb_problem%Hext(i_acc,1) = 0.0_DP
           gb_problem%Hext(i_acc,2:4) = H_current
 
-          gb_solution%M_out(:,:,i_acc,1) =  transpose( M_out(1:ntot,:,i_trial) )
-          gb_solution%M_out(:,:,i_acc,2) =  transpose( M_out((ntot+1):2*ntot,:,i_trial) )
-          gb_solution%M_out(:,:,i_acc,3) =  transpose( M_out((2*ntot+1):3*ntot,:,i_trial)  )
+          gb_solution%M_out(:,:,i_acc,1) =  transpose( M_out(1:ntot,:,1) )
+          gb_solution%M_out(:,:,i_acc,2) =  transpose( M_out((ntot+1):2*ntot,:,1) )
+          gb_solution%M_out(:,:,i_acc,3) =  transpose( M_out((2*ntot+1):3*ntot,:,1)  )
 
           call StoreHeffComponents ( gb_problem, gb_solution )
 
@@ -2430,6 +2450,52 @@
 #endif
     end subroutine initExchangeGpu
 
+
+    !>-----------------------------------------
+    !> @brief
+    !> Builds the kernel of the FFT demag convolution (DemagApproximationConvolution) for the plan
+    !> that initDemagConvolution has set up without it in gb_demagConv. With useCuda on, the kernel
+    !> goes to the GPU one component at a time and the field is from then on computed by
+    !> cudaDemagConvApply in updateDemagfield; the host then never holds more than one transformed
+    !> component. The CPU version, with all six components on the host, is built when MagTense is
+    !> built without CUDA, when useCuda is off, when MAGTENSE_DEMAGCONV_GPU=0 is set and when the
+    !> GPU initialization fails (e.g. out of memory).
+    !> @param[in] problem the struct containing the problem
+    !>-----------------------------------------
+    subroutine initDemagConvKernel( problem )
+    type(MicroMagProblem),intent(in) :: problem
+    integer :: status
+    real(DP) :: bytes, imagRatio
+    character(len=100) :: prog_str
+
+    gb_demag_gpu = .false.
+#if USE_CUDA
+    if ( problem%useCuda .eq. useCudaTrue ) then
+        call cudaDemagConvInit( gb_demagConv, problem%Ms, status, bytes, imagRatio )
+        !The kernel is mirrored exactly, so its transform is real up to the round-off of the FFT
+        if ( imagRatio .gt. 1.0e-6_DP ) then
+            write(prog_str,'(A,ES8.1,A)') 'Demag convolution: the transformed kernel has an imaginary part of ', imagRatio, ' (relative)'
+            call displayGUIMessage( trim(prog_str) )
+        endif
+        gb_demag_gpu = ( status .eq. 0 )
+        select case ( status )
+        case ( 0 )
+            !The plan keeps only its FFT handle, which is not needed any more. Should the GPU fail
+            !later, updateDemagfield builds the CPU version from scratch.
+            call freeDemagConvolution( gb_demagConv )
+            write(prog_str,'(A,F8.1,A)') 'Demag convolution on the GPU (', bytes / 2.0_DP**20, ' MB)'
+            call displayGUIMessage( trim(prog_str) )
+        case ( 1 )
+            call displayGUIMessage( 'Demag convolution on the CPU (MAGTENSE_DEMAGCONV_GPU=0)' )
+        case default
+            write(prog_str,'(A,I3,A)') 'Demag convolution on the CPU (GPU initialization failed, status ', status, ')'
+            call displayGUIMessage( trim(prog_str) )
+        end select
+    endif
+#endif
+    if ( .not. gb_demag_gpu ) call buildDemagConvolutionKernel( gb_demagConv )
+    end subroutine initDemagConvKernel
+
     
     !>-----------------------------------------
     !> @author Kaspar K. Nielsen, kasparkn@gmail.com, DTU, 2019
@@ -2529,7 +2595,9 @@
     if (any(problem%K0 .ne. 0)) then
         call uniaxialAnisotropyField( problem%Kfact, problem%Axx, problem%Axy, problem%Axz, problem%Ayy, problem%Ayz, &
             problem%Azz, solution%Mx, solution%My, solution%Mz, solution%Hkx, solution%Hky, solution%Hkz )
-    else
+    else if ( allocated(problem%Kfact_arr) ) then
+        !General expansion. Without any anisotropy Kfact_arr is not allocated and the field stays
+        !at the zeros that initializeSolution put there.
         call trace%begin( "updateAnisotropy_calc", itimer=itimer2, verbose=2 )
         call generalAnisotropyField( problem%CrystalAxis, problem%Kfact_arr, solution%Mx, solution%My, solution%Mz, &
             solution%Hkx, solution%Hky, solution%Hkz )
@@ -2688,6 +2756,8 @@ end subroutine updateDemagfieldDipFmm
     real(SP) :: pref,alpha,beta
     complex(kind=4) :: alpha_c, beta_c
     real(SP), dimension(:), allocatable :: temp, mx, my, mz
+    real(DP), dimension(:), allocatable :: Hx, Hy, Hz   !> Demag field of the convolution, in double precision
+    logical :: convOnGpu                                !> The convolution of this call was done on the GPU
     character*(100) :: prog_str
     integer, save :: itimer = 0
 
@@ -2742,7 +2812,34 @@ end subroutine updateDemagfieldDipFmm
             call cudaMatrVecMult_sparse( solution%Mx_s, solution%My_s, solution%Mz_s, solution%HmX, solution%HmY, solution%HmZ, pref )
 #endif
         endif
-        
+    elseif ( problem%demag_approximation .eq. DemagApproximationConvolution ) then ! edit by Juliane, jbjbudtu.dk
+        !FFT convolution on the uniform grid (DemagConvolution). The dense path scales the tensor
+        !columns by Ms; here the magnetization of each cell, Ms*m, is passed instead
+        convOnGpu = .false.
+#if USE_CUDA
+        if ( gb_demag_gpu ) then
+            !On the GPU in single precision (cuFFT); Ms is multiplied on there
+            call cudaDemagConvApply( solution%Mx_s, solution%My_s, solution%Mz_s, solution%HmX, solution%HmY, solution%HmZ, stat )
+            convOnGpu = ( stat .eq. 0 )
+            if ( .not. convOnGpu ) then
+                !The kernel of the CPU version was released when the GPU took over, so build it again
+                call displayGUIMessage( 'Demag convolution on the GPU failed - continuing on the CPU' )
+                call cudaDemagConvDestroy()
+                gb_demag_gpu = .false.
+                call initDemagConvolution( gb_demagConv, (/ problem%grid%nx, problem%grid%ny, problem%grid%nz /), &
+                    (/ problem%grid%dx, problem%grid%dy, problem%grid%dz /) )
+            endif
+        endif
+#endif
+        if ( .not. convOnGpu ) then
+            !On the CPU in double precision (MKL)
+            allocate( Hx(ntot), Hy(ntot), Hz(ntot) )
+            call applyDemagConvolution( gb_demagConv, problem%Ms * solution%Mx, problem%Ms * solution%My, problem%Ms * solution%Mz, Hx, Hy, Hz )
+            solution%HmX = real( Hx, SP )
+            solution%HmY = real( Hy, SP )
+            solution%HmZ = real( Hz, SP )
+            deallocate( Hx, Hy, Hz )
+        endif
     elseif ( ( problem%demag_approximation .eq. DemagApproximationFFTThreshold ) .or. ( problem%demag_approximation .eq. DemagApproximationFFTThresholdFraction ) ) then
 
         if ( problem%useCuda .eq. useCudaFalse ) then
@@ -2941,6 +3038,9 @@ end subroutine updateDemagfieldDipFmm
         !Refuse a macrogeometry whose copies overlap before any tensor is built
         call checkMacrogeometrySpacing( problem )
 
+        !Refuse settings the FFT demag convolution does not support, before anything is built
+        if ( problem%demag_approximation .eq. DemagApproximationConvolution ) call checkDemagConvolutionInput( problem ) ! edit by Juliane, jbjbu@dtu.dk
+
         !Demagnetization tensor matrix
 #if USE_CDFMM
         if (problem%use_cdfmm) then
@@ -3028,6 +3128,47 @@ end subroutine updateDemagfieldDipFmm
 
     end subroutine checkMacrogeometrySpacing
     
+    !>-----------------------------------------
+    !> @author Juliane Bjørn Budde, jbjbu@dtu.dk, DTU, 2026
+    !> @brief
+    !> Stops on settings that FFT demag convolution (DemagApproximationConvolution) does not support.
+    !> Convolution relies on the translation invariance of a uniform grid,
+    !> does not yet include the periodic copies of the macrogeometry and stores no dense demag tensor
+    !> that would be written to or read from disk.
+    !> Always uses the cell-averaged (Newell, DOI: 10.1029/93JB00694) tensor, from its asymptotic
+    !> expansion beyond about 10 cells (see DemagConvolution)
+    !> @param[in] problem the struct containing the problem.
+    !---------------------------------------------------------------------------
+    subroutine checkDemagConvolutionInput( problem )
+    type(MicroMagProblem),intent(in) :: problem ! Problem data structure
+
+    if ( problem%grid%gridType .ne. gridTypeUniform ) then 
+        call displayGUIMessage( 'MagTense: the convolution demag approximation needs a uniform grid' )
+        call abortMagTense( 'checkDemagConvolutionInput: convolution needs a uniform grid' )
+    endif
+    if ( .not. all( problem%macrogrid%n_macro .eq. 0 ) ) then
+        call displayGUIMessage( 'MagTense: the convolution demag approximation does not currently include' )
+        call displayGUIMessage( 'MagTense: the periodic copies of the macrogeometry (n_macro)' )
+        call abortMagTense( 'checkDemagConvolutionInput: convolution does not support n_macro' )
+    endif
+    if ( problem%demagTensorReturnState .gt. DemagTensorReturnMemory .or. &
+         problem%demagTensorLoadState .gt. DemagTensorReturnMemory ) then
+        call displayGUIMessage( 'MagTense: the convolution demag approximation stores no demag tensor' )
+        call displayGUIMessage( 'MagTense: that can be written to or read from disk' )
+        call abortMagTense( 'checkDemagConvolutionInput: convolution has no tensor file' )
+    endif
+#if USE_CDFMM
+    if ( problem%use_cdfmm ) then
+        call displayGUIMessage( 'MagTense: the convolution demag approximation cannot be combined with the FMM (dip-fmm)' )
+        call abortMagTense( 'checkDemagConvolutionInput: convolution and FMM both selected' )
+    endif
+#endif
+    if ( problem%useAvgN .ne. useAvgNTrue ) then
+        call displayGUIMessage( 'MagTense: the convolution demag approximation always uses the' )
+        call displayGUIMessage( 'MagTense: cell-averaged tensor, so useAvgN = 0 is ignored' )
+    endif
+
+    end subroutine checkDemagConvolutionInput
     
     !>-----------------------------------------
     !> @author Kaspar K. Nielsen, kasparkn@gmail.com, DTU, 2019
@@ -3152,6 +3293,17 @@ end subroutine updateDemagfieldDipFmm
     !Macrogeometry info (added by F. Durhuus)
     n_macro = problem%macrogrid%n_macro
     shiftVec = problem%macrogrid%shiftVec
+
+    !The FFT convolution keeps only the transformed tensor of every cell offset (DemagConvolution)
+    !and none of the dense matrices below. Ms is applied to M in updateDemagfield instead.
+    if ( problem%demag_approximation .eq. DemagApproximationConvolution ) then ! edit by Juliane, jbjbu@dtu.dk
+        !The kernel is built by initDemagConvKernel: straight onto the GPU with CUDA, on the host otherwise
+        call initDemagConvolution( gb_demagConv, (/ nx, ny, nz /), &
+            (/ problem%grid%dx, problem%grid%dy, problem%grid%dz /), buildKernel=.false. )
+        call initDemagConvKernel( problem )
+        call trace%end( "ComputeDemagfieldTensor", itimer=itimer, verbose=1 )
+        return
+    endif
 
     !Demag tensor components
     allocate( problem%Kxx(ntot,ntot), problem%Kxy(ntot,ntot), problem%Kxz(ntot,ntot) )
@@ -3645,25 +3797,32 @@ end subroutine updateDemagfieldDipFmm
     subroutine ComputeAnisotropyTerm3D( problem )
     type(MicroMagProblem),intent(inout) :: problem             !> Struct containing the problem
     
-    integer :: nx,ny,nz,ntot, i
+    integer :: nx,ny,nz,ntot, i, nK
+    logical :: hasK0arr, hasCubic
+    real(DP),dimension(:,:,:),allocatable :: axes
     integer, save :: itimer = 0
     
     ntot = size(problem%Ms)
 
     call trace%begin( "ComputeAnisotropyTerm3D", itimer=itimer, verbose=1 )
+    !K0_arr may be left out (not allocated) by the caller when it is not used
+    hasK0arr = .false.
+    if ( allocated(problem%K0_arr) ) hasK0arr = any( problem%K0_arr .ne. 0 )
+    hasCubic = any(problem%K1 .ne. 0) .or. any(problem%K2 .ne. 0)
+    if ( allocated(problem%Kfact_arr) ) deallocate( problem%Kfact_arr )
     !--- We use the general formulation introduced in updateAnisotropy
     !--- If the user has specified a value for the uniaxial anisotropy or the cubic anisotropy, we use transform
     !--- those to the general matrix formulation
-    allocate(problem%Kfact_arr(size(problem%Ms),6,3))
-    problem%Kfact_arr(:,:,:) = 0.0
+    !--- Kfact_arr, 18 values per cell, is only allocated when that formulation is used: not for the
+    !--- uniaxial anisotropy, which has its own path, and not when there is no anisotropy at all.
+    !--- updateAnisotropy and computeEnergies take a Kfact_arr that is not allocated as no general term.
     
     !The three ways of specifying the anisotropy are not combined by the code below: the uniaxial
     !K0 is evaluated through its own Axx..Azz path in updateAnisotropy, while the cubic K1/K2 and
     !the general K0_arr share the Kfact_arr path. Combining K0 with either of the other two used to
     !drop the other term without saying so, so it is now rejected outright. K1/K2 and K0_arr are
     !compatible - they live in the same rotated frame - and are summed.
-    if ( any(problem%K0 .ne. 0) .and. &
-         ( any(problem%K1 .ne. 0) .or. any(problem%K2 .ne. 0) .or. any(problem%K0_arr .ne. 0) ) ) then
+    if ( any(problem%K0 .ne. 0) .and. ( hasCubic .or. hasK0arr ) ) then
         call displayGUIMessage( 'MagTense: the uniaxial anisotropy K0 cannot be combined with K1, K2 or K0_arr' )
         call displayGUIMessage( 'MagTense: express the uniaxial term through K0_arr(:,1,:) instead, or set K0 to zero' )
         call abortMagTense( 'ComputeAnisotropyTerm3D: K0 cannot be combined with K1, K2 or K0_arr' )
@@ -3671,9 +3830,6 @@ end subroutine updateDemagfieldDipFmm
 
     if (any(problem%K0 .ne. 0)) then !Uniaxial anisotropy
         call displayGUIMessage( 'Assuming uniaxial anisotropy' )
-        do i = 1,size(problem%Ms)
-            problem%Kfact_arr(i,1,3) = problem%K0(i) / ( mu0 * problem%Ms(i) )
-        end do
 
         !Note: this branch deliberately does not touch problem%CrystalAxis. It used to overwrite
         !row 3 with u_ea and leave rows 1 and 2 at whatever the caller passed, which produced a
@@ -3693,13 +3849,40 @@ end subroutine updateDemagfieldDipFmm
         problem%Azz = problem%u_ea(:,3) * problem%u_ea(:,3)
 
         
-    else
+    else if ( hasK0arr .or. hasCubic ) then
         !General anisotropy. K0_arr is the base, and the cubic constants are added on top of it.
-        do i = 1,size(problem%Ms)
-            problem%Kfact_arr(i,:,:) = problem%K0_arr(i,:,:) / ( mu0 * problem%Ms(i) )
-        end do
+        !K0_arr holds one expansion per cell, or a single one that applies to every cell.
+        allocate(problem%Kfact_arr(ntot,6,3))
+        problem%Kfact_arr(:,:,:) = 0.0
+        if ( hasK0arr ) then
+            nK = size(problem%K0_arr,1)
+            if ( nK .ne. 1 .and. nK .ne. ntot ) then
+                call abortMagTense( 'ComputeAnisotropyTerm3D: K0_arr must have one expansion or one per cell' )
+            endif
+            do i = 1,ntot
+                problem%Kfact_arr(i,:,:) = problem%K0_arr(min(i,nK),:,:) / ( mu0 * problem%Ms(i) )
+            end do
+        endif
 
-        if (any(problem%K1 .ne. 0) .or. any(problem%K2 .ne. 0)) then !Cubic anisotropy
+        !The crystal axes: one frame per cell, a single frame for every cell, or none, which is
+        !the frame of the grid (unit matrix). generalAnisotropyField reads one frame per cell.
+        if ( .not. allocated(problem%CrystalAxis) ) then
+            allocate( problem%CrystalAxis(ntot,3,3) )
+            problem%CrystalAxis = 0.0_DP
+            problem%CrystalAxis(:,1,1) = 1.0_DP
+            problem%CrystalAxis(:,2,2) = 1.0_DP
+            problem%CrystalAxis(:,3,3) = 1.0_DP
+        else if ( size(problem%CrystalAxis,1) .eq. 1 .and. ntot .gt. 1 ) then
+            allocate( axes(ntot,3,3) )
+            do i = 1,ntot
+                axes(i,:,:) = problem%CrystalAxis(1,:,:)
+            end do
+            call move_alloc( axes, problem%CrystalAxis )
+        else if ( size(problem%CrystalAxis,1) .ne. ntot ) then
+            call abortMagTense( 'ComputeAnisotropyTerm3D: CrystalAxis must have one frame or one per cell' )
+        endif
+
+        if ( hasCubic ) then !Cubic anisotropy
             call displayGUIMessage( 'Assuming cubic anisotropy' )
             !The sign is negative because updateAnisotropy negates the whole expansion on the way
             !back out of the rotated frame, which is what makes a positive K0 an easy axis. Feeding

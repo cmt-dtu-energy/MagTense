@@ -67,8 +67,9 @@ def captured_stdout():
 
 
 def summary_counts(text: str) -> dict:
-    # list-directed Fortran output wraps at 80 columns with a leading blank on the continuation
-    text = text.replace("\n ", "")
+    # list-directed Fortran output wraps at 80 columns with a leading blank on the continuation;
+    # on Windows the line ends are \r\n, which the pattern below would not match across
+    text = text.replace("\r", "").replace("\n ", "")
     m = re.search(r"Adaptive hysteresis summary: accepted\s+(\d+), rejected \(dM\)\s+(\d+), "
                   r"rejected \(short-circuit\)\s+(\d+), rejected \(sign change\)\s+(\d+), "
                   r"rejected \(not converged\)\s+(\d+)", text)

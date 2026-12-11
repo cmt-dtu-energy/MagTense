@@ -26,10 +26,12 @@ subroutine loadMicroMagProblem( ntot, grid_n, grid_L, grid_type, u_ea, ProblemMo
                                                                  !> negative = use harmonic mean
     integer(4),dimension(3),intent(in) :: grid_n
     real(8),dimension(3),intent(in) :: grid_L
-    real(8),dimension(ntot, 3),intent(in) :: grid_pts
-    integer(4),dimension(4, ntot),intent(in) :: grid_ele
+    !grid_pts, grid_ele and grid_abc have ntot rows (columns for grid_ele) on the grids that use
+    !them and any size otherwise; K0_arr and crysaxis have ntot rows when given and one otherwise
+    real(8),dimension(:,:),intent(in) :: grid_pts
+    integer(4),dimension(:,:),intent(in) :: grid_ele
     real(8),dimension(grid_nnod, 3),intent(in) :: grid_nod
-    real(8),dimension(ntot, 3),intent(in) :: grid_abc
+    real(8),dimension(:,:),intent(in) :: grid_abc
     real(8),dimension(ntot, 3),intent(in) :: u_ea
     real(8),dimension(nt_Hext, 4),intent(in) :: Hext
     real(8),dimension(nt),intent(in) :: t
@@ -46,8 +48,8 @@ subroutine loadMicroMagProblem( ntot, grid_n, grid_L, grid_type, u_ea, ProblemMo
     integer(4),intent(in) :: N_ret, N_load, setTimeDis, useCVODE, useReturnHall, useAvgN, useDemag, exch_meth, exch_intpn, passExch
     real(8),intent(in) :: gamma, alpha, tol, thres, conv_tol, dem_thres
 	real(8),dimension(ntot),intent(in) :: A0, Ms, K0, K1, K2, temperature
-	real(8),dimension(ntot,6,3),intent(in) :: K0_arr
-	real(8),dimension(ntot,3,3),intent(in):: crysaxis
+	real(8),dimension(:,:,:),intent(in) :: K0_arr
+	real(8),dimension(:,:,:),intent(in):: crysaxis
     integer(4), dimension(3) :: N_ave
     real(8) :: demag_fac
 	real(8), intent(in) :: CV, exch_weigh
@@ -284,10 +286,13 @@ subroutine loadMicroMagProblem( ntot, grid_n, grid_L, grid_type, u_ea, ProblemMo
 	!                             [v1_x v2_x v3_x]
 	!problem%CrystalAxis(i,:,:) = [v1_y v2_y v3_y]
 	!                             [v1_z v2_z v3_z]
-	problem%CrystalAxis =  crysaxis
-    problem%K0_arr = k0_arr
-    problem%K1 = k1	
+	!The expansion and the crystal axes are stored only when the general anisotropy is in use,
+	!i.e. when K0_arr, K1 or K2 is not zero everywhere. ComputeAnisotropyTerm3D takes a K0_arr
+	!that is not allocated as zero and crystal axes that are not allocated as the unit matrix.
+    problem%K1 = k1
     problem%K2 = k2
+    if ( any( k0_arr .ne. 0 ) ) problem%K0_arr = k0_arr
+    if ( any( k0_arr .ne. 0 ) .or. any( k1 .ne. 0 ) .or. any( k2 .ne. 0 ) ) problem%CrystalAxis = crysaxis
 
     !----------------- Interface exchange between two materials -----------------------
     !Only stored when there is more than one material, so that a problem that does not use

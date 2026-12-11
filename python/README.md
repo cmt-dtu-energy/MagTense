@@ -27,7 +27,7 @@ The tool `f2py` of the NumPy package is used to wrap the [interface file](./Fort
   conda install -y python=3.13
   python3 -m pip install numpy meson ninja charset-normalizer build
   conda config --env --add channels nvidia/label/cuda-13.3.1
-  conda install -y cuda-nvcc libcusparse-dev libcublas-dev cuda-cudart-dev libnvjitlink-dev
+  conda install -y cuda-nvcc libcusparse-dev libcublas-dev libcufft-dev cuda-cudart-dev libnvjitlink-dev
   conda config --env --add channels https://software.repos.intel.com/python/conda/
   conda install -y mkl mkl-devel mkl-static "dpcpp_linux-64" "ifx_linux-64"
   conda install -y cmake

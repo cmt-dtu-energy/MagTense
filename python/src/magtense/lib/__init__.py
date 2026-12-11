@@ -31,7 +31,7 @@ if hasattr(os, "add_dll_directory"):
     dll_paths.append(nvidia_path / "cu13" / "bin" / "x86_64")
     dll_paths += [
         nvidia_path / lib / "bin"
-        for lib in ["cublas", "cuda_runtime", "cusparse", "nvjitlink"]
+        for lib in ["cublas", "cuda_runtime", "cufft", "cusparse", "nvjitlink"]
     ]
 
     for dll_path in dll_paths:

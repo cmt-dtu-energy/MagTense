@@ -65,7 +65,7 @@ def _fortran_result(n_fields: int, n_accepted: int) -> list:
         np.arange(12, dtype=float) + 60.0,        # exchange values
         70,                                       # exchange row dimension
         80,                                       # exchange column dimension
-        np.full((2, n_fields, 4), 90.0),          # energies
+        np.full((2, n_fields, 5), 90.0),          # energies
         np.arange(n_fields) + 100,                # field evaluations
         np.arange(n_fields) + 200,                # minimizer iterations
         np.full(n_fields, 1e-6),                  # final torque
