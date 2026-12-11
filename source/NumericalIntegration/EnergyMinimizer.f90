@@ -116,6 +116,15 @@ module EnergyMinimizer
     real,parameter,private :: E_rise_rel = 1.0e-6    !> Allowed energy rise per step, relative to E_scale
     real,parameter,private :: eig_step = 1.0e-4      !> Rotation of the most displaced vector in the finite-difference Hessian product [rad]
     logical,parameter,private :: eig_debug = .false. !> Report every Lanczos step (development aid)
+    !> Precision the Lanczos vectors are stored in. They are held in the tangent coordinates of each
+    !> vector (two numbers per cell instead of three, see tangentPack), and single precision is
+    !> enough: the Hessian products they span are finite differences of a field that is itself
+    !> evaluated in single precision (the demag field), with a relative error near 1e-3, and the
+    !> eigenvalue is only wanted to eig_tol = 1e-2. With eig_maxiter = 60 the basis then takes
+    !> 2 x 60 x 4 = 480 bytes per cell instead of 3 x 60 x 8 = 1440. All arithmetic on the vectors
+    !> is still done in double precision.
+    integer,parameter,private :: lanczos_kind = selected_real_kind(6, 37)
+    private :: tangentBasis, tangentPack, tangentUnpack
     !> Entries per task of the loops over the state. The minimizer runs on the master thread of the
     !> solver's parallel region, so these loops are split into blocks, each an OpenMP task for the
     !> other threads of the team (serial outside a parallel region). Explicit tasks rather than
@@ -560,6 +569,66 @@ module EnergyMinimizer
     end subroutine projectTangent
 
     !>-----------------------------------------
+    !> An orthonormal basis e1, e2 of the plane perpendicular to the unit vector (mx, my, mz):
+    !> e1 is the normalised cross product with the coordinate axis that m is least aligned with,
+    !> e2 = m x e1. Depends on m only, so packing and unpacking at the same state agree.
+    !>-----------------------------------------
+    pure subroutine tangentBasis( mx, my, mz, e1, e2 )
+    real,intent(in) :: mx, my, mz
+    real,dimension(3),intent(out) :: e1, e2
+    real :: s
+
+    if ( abs(mx) .le. abs(my) .and. abs(mx) .le. abs(mz) ) then
+        s = sqrt( my**2 + mz**2 )
+        e1 = (/ 0.0, -mz / s, my / s /)            ! x cross m
+    else if ( abs(my) .le. abs(mz) ) then
+        s = sqrt( mx**2 + mz**2 )
+        e1 = (/ mz / s, 0.0, -mx / s /)            ! y cross m
+    else
+        s = sqrt( mx**2 + my**2 )
+        e1 = (/ -my / s, mx / s, 0.0 /)            ! z cross m
+    endif
+    e2 = (/ my * e1(3) - mz * e1(2), mz * e1(1) - mx * e1(3), mx * e1(2) - my * e1(1) /)
+    end subroutine tangentBasis
+
+    !>-----------------------------------------
+    !> Coordinates c of the vectors v (3n layout) in the tangent bases of the unit vectors m:
+    !> c(i) = v_i . e1_i and c(n+i) = v_i . e2_i. The component of v_i along m_i is dropped, so
+    !> this is also the projection onto the tangent space.
+    !>-----------------------------------------
+    subroutine tangentPack( m, v, n, c )
+    real,dimension(:),intent(in) :: m, v
+    integer,intent(in) :: n
+    real,dimension(:),intent(out) :: c
+    real,dimension(3) :: e1, e2
+    integer :: i
+
+    do i = 1, n
+        call tangentBasis( m(i), m(n+i), m(2*n+i), e1, e2 )
+        c(i)   = e1(1) * v(i) + e1(2) * v(n+i) + e1(3) * v(2*n+i)
+        c(n+i) = e2(1) * v(i) + e2(2) * v(n+i) + e2(3) * v(2*n+i)
+    end do
+    end subroutine tangentPack
+
+    !>-----------------------------------------
+    !> The tangent vectors v (3n layout) with the coordinates c of tangentPack
+    !>-----------------------------------------
+    subroutine tangentUnpack( m, c, n, v )
+    real,dimension(:),intent(in) :: m, c
+    integer,intent(in) :: n
+    real,dimension(:),intent(out) :: v
+    real,dimension(3) :: e1, e2
+    integer :: i
+
+    do i = 1, n
+        call tangentBasis( m(i), m(n+i), m(2*n+i), e1, e2 )
+        v(i)     = c(i) * e1(1) + c(n+i) * e2(1)
+        v(n+i)   = c(i) * e1(2) + c(n+i) * e2(2)
+        v(2*n+i) = c(i) * e1(3) + c(n+i) * e2(3)
+    end do
+    end subroutine tangentUnpack
+
+    !>-----------------------------------------
     !> Hessian-vector product in field units at the state m, for a tangent displacement v,
     !>     (K v)_i = -P_i (A v)_i + (m_i . H_i) v_i,
     !> i.e. the linearised negative field plus the curvature of the sphere, obtained from one field
@@ -574,7 +643,7 @@ module EnergyMinimizer
     real,dimension(:),intent(in) :: m, g0, v
     integer,intent(in) :: n
     real,dimension(:),intent(out) :: Kv
-    real,dimension(:),allocatable :: m1, H1, tq1, g1
+    real,dimension(:),allocatable :: m1, H1, tq1
     real :: eps, vmax, tqmax
 
     vmax = sqrt( maxval( v(1:n)**2 + v(n+1:2*n)**2 + v(2*n+1:3*n)**2 ) )
@@ -582,22 +651,24 @@ module EnergyMinimizer
         Kv = 0.0
         return
     endif
-    allocate( m1(3*n), H1(3*n), tq1(3*n), g1(3*n) )
+    allocate( m1(3*n), H1(3*n), tq1(3*n) )
     eps = eig_step / vmax
     m1 = m + eps * v
     call normalizeVectors( m1, n )
     call heff( m1, H1 )
-    call torqueAndGradient( m1, H1, n, tq1, g1, tqmax )
-    Kv = ( g1 - g0 ) / eps
+    !The gradient at m1 is written straight into Kv, which then becomes the difference quotient
+    call torqueAndGradient( m1, H1, n, tq1, Kv, tqmax )
+    Kv = ( Kv - g0 ) / eps
     call projectTangent( m, Kv, n )
-    deallocate( m1, H1, tq1, g1 )
+    deallocate( m1, H1, tq1 )
     end subroutine hessianProduct
 
     !>-----------------------------------------
     !> Lowest eigenpair of the energy Hessian at the state m, restricted to the tangent space, by
     !> the Lanczos iteration with the matrix-free products of hessianProduct. K is self-adjoint in
     !> the inner product weighted with w_i = Ms_i V_i (mean 1), so the Lanczos vectors are
-    !> orthonormalised in that product, with full reorthogonalisation (V is 3n x maxit). The
+    !> orthonormalised in that product, with full reorthogonalisation. V holds the Lanczos vectors
+    !> in the tangent coordinates of each vector, 2n x maxit in lanczos_kind (see tangentPack). The
     !> eigenvalues are those of the energy Hessian divided by mu0 Ms_i V_i, in field units, and
     !> have the same signs: lambda > 0 means minimum, lambda < 0 saddle, with u the direction of
     !> steepest descent out of it. Converged when the residual beta_j |y_j| falls below
@@ -616,12 +687,14 @@ module EnergyMinimizer
     procedure(callback_fct), pointer :: callback
     character*(256) :: prog_str
 
-    real,dimension(:,:),allocatable :: V, T, Z
-    real,dimension(:),allocatable :: r, Kv, ev, alpha, beta
+    real(lanczos_kind),dimension(:,:),allocatable :: V   !> Lanczos vectors in tangent coordinates (2n x maxit)
+    real,dimension(:,:),allocatable :: T, Z
+    real,dimension(:),allocatable :: r, Kv, rt, ev, alpha, beta
     real :: nrm, resid, c, lambda_prev
     integer :: j, i, jmin
 
-    allocate( V(3*n, maxit), r(3*n), Kv(3*n), alpha(maxit), beta(maxit) )
+    !r: the start vector, then the current Lanczos vector in 3n; rt: the new one in tangent coordinates
+    allocate( V(2*n, maxit), r(3*n), Kv(3*n), rt(2*n), alpha(maxit), beta(maxit) )
     alpha = 0.0
     beta = 0.0
     ok = .false.
@@ -649,22 +722,27 @@ module EnergyMinimizer
     u = 0.0
     lambda_prev = huge(1.0)
     if ( nrm .le. tiny(1.0) ) then
-        deallocate( V, r, Kv, alpha, beta )
+        deallocate( V, r, Kv, rt, alpha, beta )
         return
     endif
-    V(:,1) = r / nrm
+    call tangentPack( m, r, n, rt )
+    V(:,1) = real( rt / nrm, lanczos_kind )
 
     do j = 1, maxit
-        call hessianProduct( heff, m, g0, V(:,j), n, Kv )
-        alpha(j) = wdot( V(:,j), Kv )
-        r = Kv - alpha(j) * V(:,j)
-        if ( j .gt. 1 ) r = r - beta(j-1) * V(:,j-1)
+        !The product is taken with the stored vector itself, so that alpha and the recurrence refer
+        !to exactly the vector the basis holds
+        call tangentUnpack( m, real( V(:,j), kind(r) ), n, r )
+        call hessianProduct( heff, m, g0, r, n, Kv )
+        alpha(j) = wdot( r, Kv )
+        !Packing drops the normal component, i.e. it is also the projection onto the tangent space
+        call tangentPack( m, Kv, n, rt )
+        rt = rt - alpha(j) * V(:,j)
+        if ( j .gt. 1 ) rt = rt - beta(j-1) * V(:,j-1)
         do i = 1, j
-            c = wdot( V(:,i), r )
-            r = r - c * V(:,i)
+            c = wdotT( V(:,i), rt )
+            rt = rt - c * V(:,i)
         end do
-        call projectTangent( m, r, n )
-        beta(j) = sqrt( wdot( r, r ) )
+        beta(j) = sqrt( wdotTT( rt, rt ) )
 
         !Lowest eigenpair of the tridiagonal T_j
         allocate( T(j,j), Z(j,j), ev(j) )
@@ -696,19 +774,19 @@ module EnergyMinimizer
              beta(j) .le. 1.0e-12 * max( H_scale, abs(lambda) ) ) ok = .true.
         lambda_prev = lambda
         if ( ok .or. j .eq. maxit ) then
-            !Ritz vector of the lowest eigenvalue
-            u = 0.0
+            !Ritz vector of the lowest eigenvalue, summed in tangent coordinates in double precision
+            rt = 0.0
             do i = 1, j
-                u = u + Z(i,jmin) * V(:,i)
+                rt = rt + Z(i,jmin) * V(:,i)
             end do
-            call projectTangent( m, u, n )
+            call tangentUnpack( m, rt, n, u )
             deallocate( T, Z, ev )
             exit
         endif
         deallocate( T, Z, ev )
-        V(:,j+1) = r / beta(j)
+        V(:,j+1) = real( rt / beta(j), lanczos_kind )
     end do
-    deallocate( V, r, Kv, alpha, beta )
+    deallocate( V, r, Kv, rt, alpha, beta )
 
     contains
 
@@ -717,6 +795,20 @@ module EnergyMinimizer
         real,dimension(:),intent(in) :: a, b
         wdot = sum( w * ( a(1:n) * b(1:n) + a(n+1:2*n) * b(n+1:2*n) + a(2*n+1:3*n) * b(2*n+1:3*n) ) )
         end function wdot
+
+        !> The same in tangent coordinates (the tangent basis of each vector is orthonormal), for a
+        !> stored Lanczos vector a and a vector b in double precision
+        real function wdotT( a, b )
+        real(lanczos_kind),dimension(:),intent(in) :: a
+        real,dimension(:),intent(in) :: b
+        wdotT = sum( w * ( a(1:n) * b(1:n) + a(n+1:2*n) * b(n+1:2*n) ) )
+        end function wdotT
+
+        !> The same for two vectors in double precision
+        real function wdotTT( a, b )
+        real,dimension(:),intent(in) :: a, b
+        wdotTT = sum( w * ( a(1:n) * b(1:n) + a(n+1:2*n) * b(n+1:2*n) ) )
+        end function wdotTT
 
     end subroutine lowestEigenpair
 
