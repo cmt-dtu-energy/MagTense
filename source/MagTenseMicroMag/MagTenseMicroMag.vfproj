@@ -230,6 +230,7 @@
 				</FileConfiguration>
 			</File>
 			<File RelativePath=".\DemagAuxFunctions.f90"/>
+			<File RelativePath=".\DemagConvolution.f90"/>
 			<File RelativePath=".\DipFmmDemag.f90">
 				<FileConfiguration Name="Release_Standalone_exe|x64" ExcludedFromBuild="true">
 				</FileConfiguration>

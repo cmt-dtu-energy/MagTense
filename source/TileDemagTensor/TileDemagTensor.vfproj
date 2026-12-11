@@ -73,6 +73,7 @@
 			<File RelativePath=".\TileTetrahedronPairTensor.f90"/>
 			<File RelativePath=".\TileTriangle.f90"/>
 			<File RelativePath=".\TileTriangleTriangle.f90"/>
+			<File RelativePath=".\TileUniformGridTensor.f90"/>
 		</Filter>
 	</Files>
 	<Globals/>

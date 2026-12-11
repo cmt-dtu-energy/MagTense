@@ -15,7 +15,7 @@ CDFMM_ROOT =
 
 # Exchange: one module per operator, ExchangeOperator is the entry point of the solver. The order
 # is the compile order (modules before their users).
-LIBSRC_SOURCES = MicroMagParameters util_micromag DemagAuxFunctions FortranCuda \
+LIBSRC_SOURCES = MicroMagParameters util_micromag DemagAuxFunctions DemagConvolution FortranCuda \
 	UnstructuredMeshAnalysis TetrahedralMeshAnalysis \
 	ExchangeMeshTopology ExchangeDirectLaplacian ExchangeCellHessian ExchangeSushi ExchangeUniform \
 	ExchangeOperator
