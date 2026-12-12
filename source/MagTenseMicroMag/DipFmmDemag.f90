@@ -114,9 +114,24 @@ contains
         else
             options%static_matrix_backend = CDFMM_STATIC_MATRIX_PORTABLE
         end if
+        ! Equal cells on a lattice have few distinct near-field pair tensors: with this hint
+        ! dip-fmm stores them once instead of one tensor per pair. The field is the same.
+        if (uniform_cells) then
+            options%spatial_layout = CDFMM_LAYOUT_REGULAR_GRID
+            ! The oneMKL M2L executor keeps every interaction of a level gathered (about
+            ! 2.5 kB per cell with 64 cells per leaf, single precision, order 10); the
+            ! portable one works target by target and needs next to nothing, for an M2L
+            ! stage that is two to three times slower. Memory is what limits the grid.
+            options%static_matrix_backend = CDFMM_STATIC_MATRIX_PORTABLE
+        end if
 #if USE_CUDA
         if (problem%useCuda == useCudaTrue) then
             options%backend = CDFMM_BACKEND_CUDA_FULL
+            ! On a uniform grid the near field and the M2L stage run on the GPU and the
+            ! leaf operators (P2M, L2P) on the CPU, where dip-fmm keeps one copy per leaf
+            ! layout; the all-GPU plan stores them per cell (about 6 kB per cell at order
+            ! 10), which is what limits the grid.
+            if (uniform_cells) options%backend = CDFMM_BACKEND_CUDA_PARTIAL
         end if
 #endif
 

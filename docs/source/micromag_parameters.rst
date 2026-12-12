@@ -321,9 +321,9 @@ Exchange
      - The supplied exchange matrix in COO form, 1-based indices.
    * - \-
      - ``exch_presize``
-     - ``12``
+     - ``None``
      - Python only. Length of the returned exchange-matrix arrays as
-       ``exch_presize * ntot``.
+       ``exch_presize * ntot``. ``None``: the matrix is not returned.
    * - ``exchPBC``
      - ``exchPBC``
      - ``[0 0 0]``

@@ -15,12 +15,25 @@
 // components. It is uploaded after the exchange operator (cu_exchange_dmi_init) and then added by
 // a second kernel on the same stream, between the exchange kernel and the copy back.
 //
-// Set MAGTENSE_EXCHANGE_GPU=0 to keep the exchange field on the CPU in a CUDA run.
+// Row dictionary. On a uniform grid the rows of the operator repeat: a row is a list of column
+// offsets from its own cell and of values, and cells with the same neighbourhood (interior, a
+// face, an edge, a corner, and the same materials) have the same list. When the operator has few
+// distinct rows, each distinct row is stored once and a cell holds a two-byte index to its row,
+// instead of its column indices and values (about 88 bytes for seven entries). The kernel sums a
+// row in the same order with the same values, so the field is bit for bit that of the CSR form.
+// An operator with many distinct rows (an unstructured mesh, or a saturation magnetization or
+// exchange stiffness that differs from cell to cell) keeps the CSR form.
+//
+// Set MAGTENSE_EXCHANGE_GPU=0 to keep the exchange field on the CPU in a CUDA run, and
+// MAGTENSE_EXCHANGE_GPU_CSR=1 to keep the CSR form on the GPU.
 
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -30,6 +43,13 @@ struct ExchangeGpu {
     int *rowptr = nullptr;
     int *cols = nullptr;
     double *vals = nullptr;
+    // Row dictionary, used instead of rowptr/cols/vals when the operator has few distinct rows
+    int patterns = 0;               // number of distinct rows, 0: CSR form
+    int stride = 0;                 // entries reserved per distinct row
+    unsigned short *token = nullptr; // distinct row of every cell, n
+    int *plen = nullptr;            // entries of every distinct row, patterns
+    int *poff = nullptr;            // column minus row of every entry, patterns*stride
+    double *pval = nullptr;         // value of every entry, patterns*stride
     double *M = nullptr;    // [mx; my; mz], 3n
     double *H = nullptr;    // [hx; hy; hz], 3n
     int dnnz = 0;           // DMI operator, 3n rows, optional
@@ -73,6 +93,91 @@ __global__ void exchangeCsr3( int n, const int* __restrict__ rowptr, const int* 
     H[2*n + i] = hz;
 }
 
+// The same product from the row dictionary: cell i uses distinct row token[i], whose entries are
+// column offsets from i. The entries keep the order they have in the CSR row.
+__global__ void exchangeDict3( int n, int stride, const unsigned short* __restrict__ token,
+                               const int* __restrict__ plen, const int* __restrict__ poff,
+                               const double* __restrict__ pval, const double* __restrict__ M,
+                               double* __restrict__ H )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if ( i >= n ) return;
+    const int p = token[i];
+    const int* off = poff + (size_t)p * stride;
+    const double* val = pval + (size_t)p * stride;
+    const int len = plen[p];
+    double hx = 0.0, hy = 0.0, hz = 0.0;
+    for ( int k = 0; k < len; ++k ) {
+        const int c = i + off[k];
+        const double v = val[k];
+        hx += v * M[c];
+        hy += v * M[n + c];
+        hz += v * M[2*n + c];
+    }
+    H[i] = hx;
+    H[n + i] = hy;
+    H[2*n + i] = hz;
+}
+
+// The distinct rows of a CSR operator. Returns false when there are too many of them, or the rows
+// are too long, for the dictionary to pay off; the vectors are then meaningless.
+bool buildRowDictionary( int n, const int* rowptr, const int* cols, const double* vals,
+                         std::vector<unsigned short>& token, std::vector<int>& plen,
+                         std::vector<int>& poff, std::vector<double>& pval, int& stride )
+{
+    const int maxPatterns = 65536;  // two-byte tokens
+    const int maxStride = 64;
+    stride = 0;
+    for ( int i = 0; i < n; ++i ) {
+        const int len = rowptr[i+1] - rowptr[i];
+        if ( len > stride ) stride = len;
+    }
+    if ( n < 1 || stride < 1 || stride > maxStride ) return false;
+
+    token.resize( n );
+    plen.clear();
+    poff.clear();
+    pval.clear();
+    // Rows are compared exactly: the hash only selects the candidates
+    std::unordered_map<uint64_t, std::vector<int>> byHash;
+    std::vector<int> off( stride );
+    for ( int i = 0; i < n; ++i ) {
+        const int begin = rowptr[i];
+        const int len = rowptr[i+1] - begin;
+        uint64_t h = 1469598103934665603ULL ^ (uint64_t)len;
+        for ( int k = 0; k < len; ++k ) {
+            off[k] = cols[begin + k] - i;
+            uint64_t bits;
+            memcpy( &bits, &vals[begin + k], sizeof(bits) );
+            h = ( h ^ (uint64_t)(uint32_t)off[k] ) * 1099511628211ULL;
+            h = ( h ^ bits ) * 1099511628211ULL;
+        }
+        std::vector<int>& candidates = byHash[h];
+        int found = -1;
+        for ( int p : candidates ) {
+            if ( plen[p] != len ) continue;
+            if ( memcmp( &poff[(size_t)p * stride], off.data(), len * sizeof(int) ) == 0
+                 && memcmp( &pval[(size_t)p * stride], &vals[begin], len * sizeof(double) ) == 0 ) {
+                found = p;
+                break;
+            }
+        }
+        if ( found < 0 ) {
+            found = (int)plen.size();
+            if ( found >= maxPatterns ) return false;
+            plen.push_back( len );
+            poff.resize( poff.size() + stride, 0 );
+            pval.resize( pval.size() + stride, 0.0 );
+            memcpy( &poff[(size_t)found * stride], off.data(), len * sizeof(int) );
+            memcpy( &pval[(size_t)found * stride], &vals[begin], len * sizeof(double) );
+            candidates.push_back( found );
+        }
+        token[i] = (unsigned short)found;
+    }
+    // The dictionary has to be much smaller than the rows it replaces
+    return (size_t)plen.size() * 16 <= (size_t)n;
+}
+
 // H += A_dmi * M, one thread per row of the 3n x 3n operator
 __global__ void dmiCsrAdd( int n3, const int* __restrict__ rowptr, const int* __restrict__ cols,
                            const double* __restrict__ vals, const double* __restrict__ M,
@@ -96,6 +201,10 @@ void cu_exchange_destroy()
     cudaFree( g_exch.rowptr );
     cudaFree( g_exch.cols );
     cudaFree( g_exch.vals );
+    cudaFree( g_exch.token );
+    cudaFree( g_exch.plen );
+    cudaFree( g_exch.poff );
+    cudaFree( g_exch.pval );
     cudaFree( g_exch.M );
     cudaFree( g_exch.H );
     cudaFree( g_exch.drowptr );
@@ -117,21 +226,50 @@ int cu_exchange_init( const int* n, const int* nnz, const int* rowptr, const int
     g_exch.n = *n;
     g_exch.nnz = *nnz;
     const size_t n3 = 3 * (size_t)g_exch.n;
+
+    // The row dictionary when the operator has few distinct rows, the CSR arrays otherwise
+    std::vector<unsigned short> token;
+    std::vector<int> plen, poff;
+    std::vector<double> pval;
+    int stride = 0;
+    const char* csr = getenv( "MAGTENSE_EXCHANGE_GPU_CSR" );
+    const bool dictionary = !( csr && strcmp( csr, "1" ) == 0 )
+        && buildRowDictionary( g_exch.n, rowptr, cols, vals, token, plen, poff, pval, stride );
+
     bool ok = check( cudaStreamCreateWithFlags( &g_exch.stream, cudaStreamNonBlocking ), "cudaStreamCreate" )
-        && check( cudaMalloc( &g_exch.rowptr, (g_exch.n + 1) * sizeof(int) ), "cudaMalloc rowptr" )
-        && check( cudaMalloc( &g_exch.cols, g_exch.nnz * sizeof(int) ), "cudaMalloc cols" )
-        && check( cudaMalloc( &g_exch.vals, g_exch.nnz * sizeof(double) ), "cudaMalloc vals" )
         && check( cudaMalloc( &g_exch.M, n3 * sizeof(double) ), "cudaMalloc M" )
-        && check( cudaMalloc( &g_exch.H, n3 * sizeof(double) ), "cudaMalloc H" )
-        && check( cudaMemcpy( g_exch.rowptr, rowptr, (g_exch.n + 1) * sizeof(int), cudaMemcpyHostToDevice ), "copy rowptr" )
-        && check( cudaMemcpy( g_exch.cols, cols, g_exch.nnz * sizeof(int), cudaMemcpyHostToDevice ), "copy cols" )
-        && check( cudaMemcpy( g_exch.vals, vals, g_exch.nnz * sizeof(double), cudaMemcpyHostToDevice ), "copy vals" );
+        && check( cudaMalloc( &g_exch.H, n3 * sizeof(double) ), "cudaMalloc H" );
+    if ( ok && dictionary ) {
+        g_exch.patterns = (int)plen.size();
+        g_exch.stride = stride;
+        ok = check( cudaMalloc( &g_exch.token, token.size() * sizeof(unsigned short) ), "cudaMalloc row index" )
+            && check( cudaMalloc( &g_exch.plen, plen.size() * sizeof(int) ), "cudaMalloc row lengths" )
+            && check( cudaMalloc( &g_exch.poff, poff.size() * sizeof(int) ), "cudaMalloc row offsets" )
+            && check( cudaMalloc( &g_exch.pval, pval.size() * sizeof(double) ), "cudaMalloc row values" )
+            && check( cudaMemcpy( g_exch.token, token.data(), token.size() * sizeof(unsigned short), cudaMemcpyHostToDevice ), "copy row index" )
+            && check( cudaMemcpy( g_exch.plen, plen.data(), plen.size() * sizeof(int), cudaMemcpyHostToDevice ), "copy row lengths" )
+            && check( cudaMemcpy( g_exch.poff, poff.data(), poff.size() * sizeof(int), cudaMemcpyHostToDevice ), "copy row offsets" )
+            && check( cudaMemcpy( g_exch.pval, pval.data(), pval.size() * sizeof(double), cudaMemcpyHostToDevice ), "copy row values" );
+    } else if ( ok ) {
+        ok = check( cudaMalloc( &g_exch.rowptr, (g_exch.n + 1) * sizeof(int) ), "cudaMalloc rowptr" )
+            && check( cudaMalloc( &g_exch.cols, g_exch.nnz * sizeof(int) ), "cudaMalloc cols" )
+            && check( cudaMalloc( &g_exch.vals, g_exch.nnz * sizeof(double) ), "cudaMalloc vals" )
+            && check( cudaMemcpy( g_exch.rowptr, rowptr, (g_exch.n + 1) * sizeof(int), cudaMemcpyHostToDevice ), "copy rowptr" )
+            && check( cudaMemcpy( g_exch.cols, cols, g_exch.nnz * sizeof(int), cudaMemcpyHostToDevice ), "copy cols" )
+            && check( cudaMemcpy( g_exch.vals, vals, g_exch.nnz * sizeof(double), cudaMemcpyHostToDevice ), "copy vals" );
+    }
     if ( !ok ) {
         cu_exchange_destroy();
         return -1;
     }
     g_exch.ready = true;
     return 0;
+}
+
+// The number of distinct rows the exchange operator is stored as on the GPU, 0 for the CSR form
+int cu_exchange_patterns()
+{
+    return g_exch.ready ? g_exch.patterns : 0;
 }
 
 // Uploads the DMI operator (3n x 3n on [mx; my; mz], zero-based three-array CSR, row scaling
@@ -180,7 +318,12 @@ int cu_exchange_apply( const double* Mx, const double* My, const double* Mz, dou
     cudaMemcpyAsync( g_exch.M + n,     My, bytes, cudaMemcpyHostToDevice, s );
     cudaMemcpyAsync( g_exch.M + 2 * n, Mz, bytes, cudaMemcpyHostToDevice, s );
     const int block = 256;
-    exchangeCsr3<<< (n + block - 1) / block, block, 0, s >>>( n, g_exch.rowptr, g_exch.cols, g_exch.vals, g_exch.M, g_exch.H );
+    if ( g_exch.patterns > 0 ) {
+        exchangeDict3<<< (n + block - 1) / block, block, 0, s >>>( n, g_exch.stride, g_exch.token, g_exch.plen, g_exch.poff,
+                                                                   g_exch.pval, g_exch.M, g_exch.H );
+    } else {
+        exchangeCsr3<<< (n + block - 1) / block, block, 0, s >>>( n, g_exch.rowptr, g_exch.cols, g_exch.vals, g_exch.M, g_exch.H );
+    }
     // A launch failure (e.g. no kernel image for the device) is reported here and not by the
     // synchronization below
     if ( !check( cudaGetLastError(), "exchange kernel launch" ) ) return -1;

@@ -73,6 +73,11 @@ implicit none
             real(c_double),dimension(*),intent(in) :: vals
         end function cu_exchange_init
 
+        function cu_exchange_patterns() bind(C, name="cu_exchange_patterns")
+            use, intrinsic :: iso_c_binding, only: c_int
+            integer(c_int) :: cu_exchange_patterns
+        end function cu_exchange_patterns
+
         function cu_exchange_dmi_init( n3, nnz, rowptr, cols, vals ) bind(C, name="cu_exchange_dmi_init")
             use, intrinsic :: iso_c_binding, only: c_int, c_double
             integer(c_int) :: cu_exchange_dmi_init
@@ -342,6 +347,11 @@ implicit none
 
     status = cu_exchange_apply( Mx, My, Mz, Hx, Hy, Hz )
     end subroutine cudaExchangeApply
+
+    !> The number of distinct rows the exchange operator is stored as on the GPU; 0 for the CSR form
+    integer function cudaExchangePatterns()
+    cudaExchangePatterns = cu_exchange_patterns()
+    end function cudaExchangePatterns
 
     subroutine cudaExchangeDestroy()
     call cu_exchange_destroy()

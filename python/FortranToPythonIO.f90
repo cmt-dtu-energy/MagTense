@@ -809,6 +809,8 @@ module FortranToPythonIO
         problem%min_stall_dH_factor = min_stall_dH_factor
         problem%min_precond = min_precond
 
+        !The exchange matrix is only kept for the caller when room for it was reserved
+        problem%returnExchMat = ( exch_presize .gt. 0 )
         call SolveLandauLifshitzEquation( problem, solution )
 
         !The solver sizes these by the number of applied fields it allocated, which matches

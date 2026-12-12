@@ -279,9 +279,11 @@ elements 7-12 of the result list returned by ``run_simulation``.
 
 Because Python has to preallocate the arrays that the values are copied into,
 the parameter ``exch_presize`` sets their length as ``exch_presize * ntot``.
-The default of 12 is enough for a uniform grid; unstructured meshes with wide
-stencils need more, and the solver prints the required value if the array is
-too small:
+The matrix is only returned when ``exch_presize`` is given; by default it is
+``None``, the returned matrix is empty and neither the solver nor Python keeps
+a copy of it, which saves about 300 bytes per cell. A value of 12 is enough
+for a uniform grid; unstructured meshes with wide stencils need more, and the
+solver prints the required value if the array is too small:
 
 .. code-block:: python
 

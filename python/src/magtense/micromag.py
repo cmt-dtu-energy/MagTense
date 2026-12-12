@@ -69,6 +69,12 @@ class MicromagProblem:
                from its asymptotic expansion beyond about 10 cells (no loss of digits on large grids):
                uniform grid only, no n_macro copies. Reduces memory usage and time.
                With cuda=True the convolution runs on the GPU (cuFFT, single precision).
+        exch_presize: Room reserved for returning the exchange matrix that MagTense built, as
+            entries per cell: the matrix is returned in COO form (rows, columns, values) when
+            this is given, and has at most exch_presize * ntot entries (a uniform grid needs 7,
+            see exch_meth for unstructured grids). The default None returns an empty matrix,
+            which saves about 300 bytes per cell (the copy kept in the solver and the three
+            output arrays).
         exch_nval: Number of values in the exchange operator matrix.
         exch_nrow: Number of rows in the exchange operator matrix.
         exch_meth: Exchange operator of an unstructured grid ('tetrahedron', 'unstructuredPrisms').
@@ -291,7 +297,7 @@ class MicromagProblem:
             exch_intpn: str | None = "extended",
             exch_meth: str | None = None,
             exch_weigh: float = 8,
-            exch_presize: int = 12,
+            exch_presize: int | None = None,
             passexch: int = 0,
             filename: str = "t",
             cuda: bool = False,
@@ -375,13 +381,13 @@ class MicromagProblem:
         self.passexch = passexch
         self.usereturnhall = usereturnhall
         self.useavgn = useavgn
-        self.exch_presize = exch_presize
+        # None: the exchange matrix is not returned, and no room is reserved for it
+        self.exch_presize = 0 if exch_presize is None else int(exch_presize)
 
         self.nt_conv = nt_conv
 
         self.usereturnhall = usereturnhall
         self.usereturnhall = usereturnhall
-        self.exch_presize = exch_presize
 
         # Set grid, solver and problem type
         self.grid_type = grid_type

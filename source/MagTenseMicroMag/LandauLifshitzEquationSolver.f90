@@ -67,6 +67,7 @@
     real(DP) :: gb_abort_dM = 0.0_DP
     real(DP),dimension(3) :: gb_abort_ref = 0.0_DP
     logical :: gb_exch_gpu = .false.                            !>The exchange field is computed on the GPU (see initExchangeGpu)
+    logical :: gb_exch_host_released = .false.                  !>The host copy of the exchange operator was released after its upload (see releaseHostExchange)
     logical :: gb_dmi_gpu = .false.                             !>The DMI field is added on the GPU with the exchange field
     logical :: gb_demag_gpu = .false.                           !>The FFT demag convolution is computed on the GPU (see initDemagConvKernel)
     integer,parameter :: par_grain = 16384                      !>Cells per task of the taskloops over the cells (see computeHeff)
@@ -79,6 +80,7 @@
     private :: gb_solution,gb_problem,crossX,crossY,crossZ,HeffX,HeffY,HeffZ,HeffX2,HeffY2,HeffZ2,gb_cellVol,gb_demagConv,n_feval_count
     private :: pred_m1,pred_m2,pred_H1,pred_H2,pred_n,pred_tau,pred_u,pred_ratio_max,pred_dm_max
     private :: gb_metric_w,gb_abort_dM,gb_abort_ref,gb_exch_gpu,gb_dmi_gpu,gb_demag_gpu,par_grain,gb_exch_diag
+    private :: gb_exch_host_released
     private :: gb_stt_ptr,gb_stt_col,gb_stt_val
 
     contains
@@ -1415,6 +1417,9 @@
 
     if ( .not. allocated(gb_exch_diag) ) then
         allocate( gb_exch_diag(ntot) )
+        !releaseHostExchange reads the diagonal before it lets go of the operator, so this only
+        !rebuilds it when the minimizer is entered in a run that was set up for another solver
+        call restoreHostExchange()
         call exchangeDiagonal( gb_problem%A_exch, gb_exch_diag, ok )
         if ( .not. ok ) then
             gb_exch_diag = 0.0_DP
@@ -1816,6 +1821,7 @@
         call cudaExchangeDestroy()
         gb_exch_gpu = .false.
         gb_dmi_gpu = .false.
+        call restoreHostExchange()
     endif
 #endif
 
@@ -2406,6 +2412,83 @@
 
     !>-----------------------------------------
     !> @brief
+    !> Releases the host copy of the exchange operator (the MKL matrix) once the operator is on
+    !> the GPU, on a uniform grid whose operator the solver built itself. Nothing on the host
+    !> reads it during a run: the field comes from the GPU, and the diagonal that the minimizer's
+    !> preconditioner needs is read here first. Should the GPU fail later, or the diagonal be
+    !> asked for after all, restoreHostExchange builds the operator again. The copy of the
+    !> matrix that is returned to the caller (solution%gridinfo%Exch_mat_*) is not touched.
+    !> MAGTENSE_EXCHANGE_KEEP_HOST=1 keeps the host operator.
+    !> @param[inout] problem, the struct containing the current problem
+    !> @param[in] solution, the solution struct, with the returned copy of the matrix
+    !>-----------------------------------------
+    subroutine releaseHostExchange( problem, solution )
+    type(MicroMagProblem),intent(inout) :: problem
+    type(MicroMagSolution),intent(in) :: solution
+    character(len=8) :: env
+    integer :: envLen, envStat, stat
+    logical :: ok
+
+    gb_exch_host_released = .false.
+    if ( allocated(gb_exch_diag) ) deallocate( gb_exch_diag )
+    if ( .not. gb_exch_gpu ) return
+    if ( problem%grid%gridType .ne. gridTypeUniform .or. .not. problem%useExchange ) return
+    if ( problem%passExch .eq. passExchTrue .or. .not. allocated(solution%gridinfo%Exch_mat_r) ) return
+    call get_environment_variable( 'MAGTENSE_EXCHANGE_KEEP_HOST', env, length=envLen, status=envStat )
+    if ( envStat .eq. 0 .and. envLen .gt. 0 ) then
+        if ( env(1:1) .eq. '1' ) return
+    endif
+
+    if ( problem%solver .eq. MicroMagSolverMinimizer ) then
+        allocate( gb_exch_diag(size(problem%Jfact)) )
+        call exchangeDiagonal( problem%A_exch, gb_exch_diag, ok )
+        if ( .not. ok ) then
+            !Leave it to minimizerPrecond, with the operator still on the host
+            deallocate( gb_exch_diag )
+            return
+        endif
+    endif
+    stat = mkl_sparse_destroy( problem%A_exch )
+    gb_exch_host_released = .true.
+    end subroutine releaseHostExchange
+
+    !>-----------------------------------------
+    !> @brief
+    !> Builds the host exchange operator again after releaseHostExchange let go of it: when the
+    !> GPU has failed and the field continues on the CPU, or when its diagonal is needed.
+    !>-----------------------------------------
+    subroutine restoreHostExchange()
+    use ExchangeUniform, only : ComputeExchangeTerm3D_Uniform
+
+    if ( .not. gb_exch_host_released ) return
+    !The builder stores the copy of the matrix for the caller again
+    if ( allocated(gb_solution%gridinfo%Exch_mat_r) ) then
+        deallocate( gb_solution%gridinfo%Exch_mat_r, gb_solution%gridinfo%Exch_mat_c, gb_solution%gridinfo%Exch_mat_v )
+    endif
+    call ComputeExchangeTerm3D_Uniform( gb_problem%grid, gb_problem%A_exch, gb_problem, gb_solution )
+    gb_exch_host_released = .false.
+    call dropReturnedExchange( gb_problem, gb_solution )
+    end subroutine restoreHostExchange
+
+    !>-----------------------------------------
+    !> @brief
+    !> Frees the copy of the exchange operator that is kept for the caller, when the caller
+    !> does not want it back (problem%returnExchMat false). The interfaces then return an empty
+    !> matrix. It is about 16 bytes per non-zero, i.e. 112 bytes per cell on a uniform grid.
+    !>-----------------------------------------
+    subroutine dropReturnedExchange( problem, solution )
+    type(MicroMagProblem),intent(in) :: problem
+    type(MicroMagSolution),intent(inout) :: solution
+
+    if ( problem%returnExchMat ) return
+    if ( allocated(solution%gridinfo%Exch_mat_r) ) deallocate( solution%gridinfo%Exch_mat_r )
+    if ( allocated(solution%gridinfo%Exch_mat_c) ) deallocate( solution%gridinfo%Exch_mat_c )
+    if ( allocated(solution%gridinfo%Exch_mat_v) ) deallocate( solution%gridinfo%Exch_mat_v )
+    solution%gridinfo%Exch_mat_ntot = 0
+    end subroutine dropReturnedExchange
+
+    !>-----------------------------------------
+    !> @brief
     !> Moves the exchange operator to the GPU in a CUDA run, so that updateExchangeTerms computes
     !> the exchange field there (in FP64, as on the CPU) instead of with three sequential MKL
     !> products. The CPU stays in use when MagTense is built without CUDA, when useCuda is off,
@@ -2441,6 +2524,10 @@
         write(prog_str,'(A,I0,A,F6.2,A)') 'Exchange field on the GPU (', nnz, ' non-zeros, ', &
             real(nnz,DP) / size(problem%Jfact), ' per row)'
         call displayGUIMessage( trim(prog_str) )
+        if ( cudaExchangePatterns() .gt. 0 ) then
+            write(prog_str,'(A,I0,A)') 'Exchange operator stored as ', cudaExchangePatterns(), ' distinct rows'
+            call displayGUIMessage( trim(prog_str) )
+        endif
     case ( 1 )
         call displayGUIMessage( 'Exchange field on the CPU (MAGTENSE_EXCHANGE_GPU=0)' )
     case default
@@ -3075,6 +3162,8 @@ end subroutine updateDemagfieldDipFmm
     !Exhange term matrix
     call ComputeExchangeTerm3D( problem%grid, problem%A_exch, problem, solution )
     call initExchangeGpu( problem )
+    call releaseHostExchange( problem, solution )
+    call dropReturnedExchange( problem, solution )
 
     !Spin-transfer torque: ( u . grad ) per cell (see addSTTField)
     call ComputeSTTOperator( problem )
