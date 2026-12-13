@@ -24,8 +24,15 @@
 // An operator with many distinct rows (an unstructured mesh, or a saturation magnetization or
 // exchange stiffness that differs from cell to cell) keeps the CSR form.
 //
-// Set MAGTENSE_EXCHANGE_GPU=0 to keep the exchange field on the CPU in a CUDA run, and
-// MAGTENSE_EXCHANGE_GPU_CSR=1 to keep the CSR form on the GPU.
+// Windows. With the row dictionary a row only reads cells within a fixed distance of its own, so
+// the product is done one block of rows at a time: the part of m the block reads is uploaded, the
+// kernel runs on it and the block of the field is copied back. The device then holds two windows
+// instead of all of m and of the field (48 bytes per cell), and every row is summed exactly as in
+// one pass. The DMI operator couples all cells, so uploading it switches back to full vectors.
+//
+// Set MAGTENSE_EXCHANGE_GPU=0 to keep the exchange field on the CPU in a CUDA run,
+// MAGTENSE_EXCHANGE_GPU_CSR=1 to keep the CSR form on the GPU, and MAGTENSE_EXCHANGE_GPU_WINDOW to
+// the number of rows per window (default 4194304; 0 keeps the full vectors on the GPU).
 
 #include <cuda_runtime.h>
 #include <cstdio>
@@ -50,8 +57,12 @@ struct ExchangeGpu {
     int *plen = nullptr;            // entries of every distinct row, patterns
     int *poff = nullptr;            // column minus row of every entry, patterns*stride
     double *pval = nullptr;         // value of every entry, patterns*stride
-    double *M = nullptr;    // [mx; my; mz], 3n
-    double *H = nullptr;    // [hx; hy; hz], 3n
+    double *M = nullptr;    // [mx; my; mz], 3n, or 3*wcols with windows
+    double *H = nullptr;    // [hx; hy; hz], 3n, or 3*window with windows
+    int window = 0;         // rows per window, 0: full vectors
+    int wcols = 0;          // cells of m one window can read: window + omax - omin
+    int omin = 0;           // smallest and largest column offset of any distinct row
+    int omax = 0;
     int dnnz = 0;           // DMI operator, 3n rows, optional
     int *drowptr = nullptr;
     int *dcols = nullptr;
@@ -86,11 +97,11 @@ __global__ void exchangeCsr3( int n, const int* __restrict__ rowptr, const int* 
         const double v = vals[k];
         hx += v * M[c];
         hy += v * M[n + c];
-        hz += v * M[2*n + c];
+        hz += v * M[2*(size_t)n + c];
     }
     H[i] = hx;
     H[n + i] = hy;
-    H[2*n + i] = hz;
+    H[2*(size_t)n + i] = hz;
 }
 
 // The same product from the row dictionary: cell i uses distinct row token[i], whose entries are
@@ -112,11 +123,39 @@ __global__ void exchangeDict3( int n, int stride, const unsigned short* __restri
         const double v = val[k];
         hx += v * M[c];
         hy += v * M[n + c];
-        hz += v * M[2*n + c];
+        hz += v * M[2*(size_t)n + c];
     }
     H[i] = hx;
     H[n + i] = hy;
-    H[2*n + i] = hz;
+    H[2*(size_t)n + i] = hz;
+}
+
+// The dictionary product for rows row0 .. row0+rows-1 only. M holds the cells col0 .. col0+used-1
+// of each component in three segments of mlen, H the rows of each component in three segments of
+// hlen.
+__global__ void exchangeDictWindow3( int rows, int row0, int col0, int mlen, int hlen, int stride,
+                                     const unsigned short* __restrict__ token, const int* __restrict__ plen,
+                                     const int* __restrict__ poff, const double* __restrict__ pval,
+                                     const double* __restrict__ M, double* __restrict__ H )
+{
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if ( r >= rows ) return;
+    const int i = row0 + r;
+    const int p = token[i];
+    const int* off = poff + (size_t)p * stride;
+    const double* val = pval + (size_t)p * stride;
+    const int len = plen[p];
+    double hx = 0.0, hy = 0.0, hz = 0.0;
+    for ( int k = 0; k < len; ++k ) {
+        const int c = i + off[k] - col0;
+        const double v = val[k];
+        hx += v * M[c];
+        hy += v * M[mlen + c];
+        hz += v * M[2*(size_t)mlen + c];
+    }
+    H[r] = hx;
+    H[hlen + r] = hy;
+    H[2*(size_t)hlen + r] = hz;
 }
 
 // The distinct rows of a CSR operator. Returns false when there are too many of them, or the rows
@@ -236,9 +275,34 @@ int cu_exchange_init( const int* n, const int* nnz, const int* rowptr, const int
     const bool dictionary = !( csr && strcmp( csr, "1" ) == 0 )
         && buildRowDictionary( g_exch.n, rowptr, cols, vals, token, plen, poff, pval, stride );
 
+    // Windows when the dictionary is used and the grid is larger than one window with its halo
+    size_t mValues = n3, hValues = n3;
+    if ( dictionary ) {
+        long long window = 4194304;
+        const char* w = getenv( "MAGTENSE_EXCHANGE_GPU_WINDOW" );
+        if ( w ) window = atoll( w );
+        int omin = 0, omax = 0;
+        for ( size_t p = 0; p < plen.size(); ++p ) {
+            for ( int k = 0; k < plen[p]; ++k ) {
+                const int o = poff[p * stride + k];
+                if ( o < omin ) omin = o;
+                if ( o > omax ) omax = o;
+            }
+        }
+        const long long wcols = window + (long long)omax - (long long)omin;
+        if ( window > 0 && wcols < (long long)g_exch.n ) {
+            g_exch.window = (int)window;
+            g_exch.wcols = (int)wcols;
+            g_exch.omin = omin;
+            g_exch.omax = omax;
+            mValues = 3 * (size_t)wcols;
+            hValues = 3 * (size_t)window;
+        }
+    }
+
     bool ok = check( cudaStreamCreateWithFlags( &g_exch.stream, cudaStreamNonBlocking ), "cudaStreamCreate" )
-        && check( cudaMalloc( &g_exch.M, n3 * sizeof(double) ), "cudaMalloc M" )
-        && check( cudaMalloc( &g_exch.H, n3 * sizeof(double) ), "cudaMalloc H" );
+        && check( cudaMalloc( &g_exch.M, mValues * sizeof(double) ), "cudaMalloc M" )
+        && check( cudaMalloc( &g_exch.H, hValues * sizeof(double) ), "cudaMalloc H" );
     if ( ok && dictionary ) {
         g_exch.patterns = (int)plen.size();
         g_exch.stride = stride;
@@ -280,6 +344,22 @@ int cu_exchange_dmi_init( const int* n3, const int* nnz, const int* rowptr, cons
 {
     if ( !g_exch.ready || *n3 != 3 * g_exch.n ) return -1;
     g_exch.dmi = false;
+    if ( g_exch.window > 0 ) {
+        // The DMI product needs all of m and of the field on the device
+        double *M = nullptr, *H = nullptr;
+        const size_t full = 3 * (size_t)g_exch.n * sizeof(double);
+        if ( !check( cudaMalloc( &M, full ), "cudaMalloc M" ) || !check( cudaMalloc( &H, full ), "cudaMalloc H" ) ) {
+            cudaFree( M );
+            cudaFree( H );
+            return -1;
+        }
+        cudaStreamSynchronize( g_exch.stream );
+        cudaFree( g_exch.M );
+        cudaFree( g_exch.H );
+        g_exch.M = M;
+        g_exch.H = H;
+        g_exch.window = 0;
+    }
     cudaFree( g_exch.drowptr );
     cudaFree( g_exch.dcols );
     cudaFree( g_exch.dvals );
@@ -312,12 +392,34 @@ int cu_exchange_apply( const double* Mx, const double* My, const double* Mz, dou
 {
     if ( !g_exch.ready ) return -1;
     const int n = g_exch.n;
-    const size_t bytes = n * sizeof(double);
+    const size_t bytes = (size_t)n * sizeof(double);
     cudaStream_t s = g_exch.stream;
-    cudaMemcpyAsync( g_exch.M,         Mx, bytes, cudaMemcpyHostToDevice, s );
-    cudaMemcpyAsync( g_exch.M + n,     My, bytes, cudaMemcpyHostToDevice, s );
-    cudaMemcpyAsync( g_exch.M + 2 * n, Mz, bytes, cudaMemcpyHostToDevice, s );
     const int block = 256;
+    if ( g_exch.window > 0 ) {
+        const long long W = g_exch.window;
+        const size_t mlen = (size_t)g_exch.wcols, hlen = (size_t)g_exch.window;
+        for ( long long r0 = 0; r0 < n; r0 += W ) {
+            const long long rows = ( n - r0 < W ) ? n - r0 : W;
+            long long c0 = r0 + g_exch.omin, c1 = r0 + rows + g_exch.omax;
+            if ( c0 < 0 ) c0 = 0;
+            if ( c1 > n ) c1 = n;
+            const size_t mbytes = (size_t)( c1 - c0 ) * sizeof(double), hbytes = (size_t)rows * sizeof(double);
+            cudaMemcpyAsync( g_exch.M,            Mx + c0, mbytes, cudaMemcpyHostToDevice, s );
+            cudaMemcpyAsync( g_exch.M + mlen,     My + c0, mbytes, cudaMemcpyHostToDevice, s );
+            cudaMemcpyAsync( g_exch.M + 2 * mlen, Mz + c0, mbytes, cudaMemcpyHostToDevice, s );
+            exchangeDictWindow3<<< (unsigned)( ( rows + block - 1 ) / block ), block, 0, s >>>(
+                (int)rows, (int)r0, (int)c0, (int)mlen, (int)hlen, g_exch.stride, g_exch.token, g_exch.plen,
+                g_exch.poff, g_exch.pval, g_exch.M, g_exch.H );
+            if ( !check( cudaGetLastError(), "exchange kernel launch" ) ) return -1;
+            cudaMemcpyAsync( Hx + r0, g_exch.H,            hbytes, cudaMemcpyDeviceToHost, s );
+            cudaMemcpyAsync( Hy + r0, g_exch.H + hlen,     hbytes, cudaMemcpyDeviceToHost, s );
+            cudaMemcpyAsync( Hz + r0, g_exch.H + 2 * hlen, hbytes, cudaMemcpyDeviceToHost, s );
+        }
+        return check( cudaStreamSynchronize( s ), "exchange product" ) ? 0 : -1;
+    }
+    cudaMemcpyAsync( g_exch.M,                 Mx, bytes, cudaMemcpyHostToDevice, s );
+    cudaMemcpyAsync( g_exch.M + n,             My, bytes, cudaMemcpyHostToDevice, s );
+    cudaMemcpyAsync( g_exch.M + 2 * (size_t)n, Mz, bytes, cudaMemcpyHostToDevice, s );
     if ( g_exch.patterns > 0 ) {
         exchangeDict3<<< (n + block - 1) / block, block, 0, s >>>( n, g_exch.stride, g_exch.token, g_exch.plen, g_exch.poff,
                                                                    g_exch.pval, g_exch.M, g_exch.H );
@@ -334,7 +436,7 @@ int cu_exchange_apply( const double* Mx, const double* My, const double* Mz, dou
     }
     cudaMemcpyAsync( Hx, g_exch.H,         bytes, cudaMemcpyDeviceToHost, s );
     cudaMemcpyAsync( Hy, g_exch.H + n,     bytes, cudaMemcpyDeviceToHost, s );
-    cudaMemcpyAsync( Hz, g_exch.H + 2 * n, bytes, cudaMemcpyDeviceToHost, s );
+    cudaMemcpyAsync( Hz, g_exch.H + 2 * (size_t)n, bytes, cudaMemcpyDeviceToHost, s );
     return check( cudaStreamSynchronize( s ), "exchange product" ) ? 0 : -1;
 }
 
