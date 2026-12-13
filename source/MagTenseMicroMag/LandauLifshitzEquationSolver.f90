@@ -1559,7 +1559,8 @@
         settings%weights = gb_problem%Ms * gb_cellVol
         !The soft mode changes little between neighbouring fields, so the eigenvector of the
         !previous field is the Lanczos start vector (a random one otherwise)
-        if ( allocated(pred_u) ) settings%eig_start = pred_u
+        !It is handed over in the result, where the minimizer works on it in place
+        if ( allocated(pred_u) ) call move_alloc( pred_u, result%eig_vec )
     endif
     settings%H_scale = Ms_max
     settings%E_scale = 0.5_DP * mu0 * Ms_max**2 * sum( gb_cellVol )
@@ -1594,10 +1595,9 @@
     !stuck within the stall band (status 4) is a usable equilibrium and warm-starts the next field.
     if ( gb_problem%min_saddle_check .eq. 2 ) then
         gb_solution%min_eig(i_field) = result%eig_min
-        if ( ( result%status .le. 1 .or. result%status .eq. 4 ) .and. allocated(result%eig_vec) ) then
-            pred_u = result%eig_vec
-        else if ( result%status .ne. 3 .and. allocated(pred_u) ) then
-            deallocate( pred_u )
+        !(result%eig_vec is the vector handed over above unless a check has replaced it)
+        if ( ( result%status .le. 1 .or. result%status .eq. 3 .or. result%status .eq. 4 ) .and. allocated(result%eig_vec) ) then
+            call move_alloc( result%eig_vec, pred_u )
         endif
     endif
     if ( result%status .le. 1 .or. result%status .eq. 4 ) then
