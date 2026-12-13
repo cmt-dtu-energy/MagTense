@@ -128,6 +128,7 @@ module EnergyMinimizer
     integer,parameter,private :: eig_basis = 24
     integer,parameter,private :: eig_keep = 8
     private :: tangentBasis, tangentPack, tangentUnpack, tangentUnpackStored
+    private :: lanczosSweep, lanczosStore, lanczosCombine, lanczosRestart
     !> Entries per task of the loops over the state. The minimizer runs on the master thread of the
     !> solver's parallel region, so these loops are split into blocks, each an OpenMP task for the
     !> other threads of the team (serial outside a parallel region). Explicit tasks rather than
@@ -627,14 +628,21 @@ module EnergyMinimizer
     integer,intent(in) :: n
     real,dimension(:),intent(out) :: v
     real,dimension(3) :: e1, e2
-    integer :: i
+    integer :: i, cb, lo, hi
 
-    do i = 1, n
-        call tangentBasis( m(i), m(n+i), m(2*n+i), e1, e2 )
-        v(i)     = c(i) * e1(1) + c(n+i) * e2(1)
-        v(n+i)   = c(i) * e1(2) + c(n+i) * e2(2)
-        v(2*n+i) = c(i) * e1(3) + c(n+i) * e2(3)
+    do cb = 1, nBlocks( n )
+        lo = (cb-1) * par_grain + 1
+        hi = min( cb * par_grain, n )
+        !$omp task default(shared) firstprivate(lo, hi) private(i, e1, e2)
+        do i = lo, hi
+            call tangentBasis( m(i), m(n+i), m(2*n+i), e1, e2 )
+            v(i)     = c(i) * e1(1) + c(n+i) * e2(1)
+            v(n+i)   = c(i) * e1(2) + c(n+i) * e2(2)
+            v(2*n+i) = c(i) * e1(3) + c(n+i) * e2(3)
+        end do
+        !$omp end task
     end do
+    !$omp taskwait
     end subroutine tangentUnpack
 
     !>-----------------------------------------
@@ -647,17 +655,175 @@ module EnergyMinimizer
     real,dimension(:),intent(out) :: v
     real,dimension(3) :: e1, e2
     real :: c1, c2
-    integer :: i
+    integer :: i, cb, lo, hi
 
-    do i = 1, n
-        call tangentBasis( m(i), m(n+i), m(2*n+i), e1, e2 )
-        c1 = c(i)
-        c2 = c(n+i)
-        v(i)     = c1 * e1(1) + c2 * e2(1)
-        v(n+i)   = c1 * e1(2) + c2 * e2(2)
-        v(2*n+i) = c1 * e1(3) + c2 * e2(3)
+    do cb = 1, nBlocks( n )
+        lo = (cb-1) * par_grain + 1
+        hi = min( cb * par_grain, n )
+        !$omp task default(shared) firstprivate(lo, hi) private(i, e1, e2, c1, c2)
+        do i = lo, hi
+            call tangentBasis( m(i), m(n+i), m(2*n+i), e1, e2 )
+            c1 = c(i)
+            c2 = c(n+i)
+            v(i)     = c1 * e1(1) + c2 * e2(1)
+            v(n+i)   = c1 * e1(2) + c2 * e2(2)
+            v(2*n+i) = c1 * e1(3) + c2 * e2(3)
+        end do
+        !$omp end task
     end do
+    !$omp taskwait
     end subroutine tangentUnpackStored
+
+    !>-----------------------------------------
+    !> One pass in blocks over the new Lanczos vector rt (tangent coordinates): with do_pack it
+    !> is first set to the tangent coordinates of Kv (see tangentPack), then c1 times the stored
+    !> vector i1 and c2 times the stored vector i2 are subtracted (skipped for an index of 0),
+    !> and the weighted inner product of the result with the stored vector i_dot is returned,
+    !> or with itself for i_dot = 0. Doing the subtraction of one Gram-Schmidt step and the
+    !> product of the next in the same pass halves the passes over the basis.
+    !>-----------------------------------------
+    subroutine lanczosSweep( m, Kv, w, n, V, rt, do_pack, i1, c1, i2, c2, i_dot, dot )
+    real,dimension(:),intent(in) :: m, Kv, w
+    integer,intent(in) :: n, i1, i2, i_dot
+    real(lanczos_kind),dimension(:,:),intent(in) :: V
+    real,dimension(:),intent(inout) :: rt
+    logical,intent(in) :: do_pack
+    real,intent(in) :: c1, c2
+    real,intent(out) :: dot
+    real,dimension(:),allocatable :: part
+    real,dimension(3) :: e1, e2
+    real :: s
+    integer :: p, cb, nb, lo, hi
+
+    nb = nBlocks( n )
+    allocate( part(nb) )
+    do cb = 1, nb
+        lo = (cb-1) * par_grain + 1
+        hi = min( cb * par_grain, n )
+        !$omp task default(shared) firstprivate(cb, lo, hi) private(p, e1, e2, s)
+        if ( do_pack ) then
+            do p = lo, hi
+                call tangentBasis( m(p), m(n+p), m(2*n+p), e1, e2 )
+                rt(p)   = e1(1) * Kv(p) + e1(2) * Kv(n+p) + e1(3) * Kv(2*n+p)
+                rt(n+p) = e2(1) * Kv(p) + e2(2) * Kv(n+p) + e2(3) * Kv(2*n+p)
+            end do
+        endif
+        if ( i1 .gt. 0 ) then
+            do p = lo, hi
+                rt(p)   = rt(p)   - c1 * V(p,i1)
+                rt(n+p) = rt(n+p) - c1 * V(n+p,i1)
+            end do
+        endif
+        if ( i2 .gt. 0 ) then
+            do p = lo, hi
+                rt(p)   = rt(p)   - c2 * V(p,i2)
+                rt(n+p) = rt(n+p) - c2 * V(n+p,i2)
+            end do
+        endif
+        s = 0.0
+        if ( i_dot .gt. 0 ) then
+            do p = lo, hi
+                s = s + w(p) * ( V(p,i_dot) * rt(p) + V(n+p,i_dot) * rt(n+p) )
+            end do
+        else
+            do p = lo, hi
+                s = s + w(p) * ( rt(p)**2 + rt(n+p)**2 )
+            end do
+        endif
+        part(cb) = s
+        !$omp end task
+    end do
+    !$omp taskwait
+    dot = sum( part )
+    deallocate( part )
+    end subroutine lanczosSweep
+
+    !>-----------------------------------------
+    !> Stores rt / beta as column col of the Lanczos basis
+    !>-----------------------------------------
+    subroutine lanczosStore( rt, beta, n, V, col )
+    real,dimension(:),intent(in) :: rt
+    real,intent(in) :: beta
+    integer,intent(in) :: n, col
+    real(lanczos_kind),dimension(:,:),intent(inout) :: V
+    integer :: p, cb, lo, hi
+
+    do cb = 1, nBlocks( 2*n )
+        lo = (cb-1) * par_grain + 1
+        hi = min( cb * par_grain, 2*n )
+        !$omp task default(shared) firstprivate(lo, hi) private(p)
+        do p = lo, hi
+            V(p,col) = real( rt(p) / beta, lanczos_kind )
+        end do
+        !$omp end task
+    end do
+    !$omp taskwait
+    end subroutine lanczosStore
+
+    !>-----------------------------------------
+    !> rt = sum_i z(i) V(:,i) over the first nv columns of the Lanczos basis, in double precision
+    !>-----------------------------------------
+    subroutine lanczosCombine( V, z, nv, n, rt )
+    real(lanczos_kind),dimension(:,:),intent(in) :: V
+    real,dimension(:),intent(in) :: z
+    integer,intent(in) :: nv, n
+    real,dimension(:),intent(out) :: rt
+    integer :: p, i, cb, lo, hi
+
+    do cb = 1, nBlocks( 2*n )
+        lo = (cb-1) * par_grain + 1
+        hi = min( cb * par_grain, 2*n )
+        !$omp task default(shared) firstprivate(lo, hi) private(p, i)
+        do p = lo, hi
+            rt(p) = 0.0
+        end do
+        do i = 1, nv
+            do p = lo, hi
+                rt(p) = rt(p) + z(i) * V(p,i)
+            end do
+        end do
+        !$omp end task
+    end do
+    !$omp taskwait
+    end subroutine lanczosCombine
+
+    !>-----------------------------------------
+    !> Thick restart of a full Lanczos basis of nv vectors: its first k columns become the Ritz
+    !> vectors V Z(:,idx(1:k)), formed in place row by row, and column k+1 the next Lanczos
+    !> vector rt / beta.
+    !>-----------------------------------------
+    subroutine lanczosRestart( V, Z, idx, k, nv, n, rt, beta )
+    real(lanczos_kind),dimension(:,:),intent(inout) :: V
+    real,dimension(:,:),intent(in) :: Z
+    integer,dimension(:),intent(in) :: idx
+    integer,intent(in) :: k, nv, n
+    real,dimension(:),intent(in) :: rt
+    real,intent(in) :: beta
+    real,dimension(eig_basis) :: row
+    real :: s
+    integer :: p, i, q, cb, lo, hi
+
+    do cb = 1, nBlocks( 2*n )
+        lo = (cb-1) * par_grain + 1
+        hi = min( cb * par_grain, 2*n )
+        !$omp task default(shared) firstprivate(lo, hi) private(p, i, q, s, row)
+        do p = lo, hi
+            do q = 1, nv
+                row(q) = V(p,q)
+            end do
+            do i = 1, k
+                s = 0.0
+                do q = 1, nv
+                    s = s + row(q) * Z(q,idx(i))
+                end do
+                V(p,i) = real( s, lanczos_kind )
+            end do
+            V(p,k+1) = real( rt(p) / beta, lanczos_kind )
+        end do
+        !$omp end task
+    end do
+    !$omp taskwait
+    end subroutine lanczosRestart
 
     !>-----------------------------------------
     !> Hessian-vector product in field units at the state m, for a tangent displacement v,
@@ -669,27 +835,82 @@ module EnergyMinimizer
     !> covers a nonlinear (cubic) anisotropy, which a product with the field operator would not.
     !> g0 is the gradient at m, which the caller already has.
     !>-----------------------------------------
-    subroutine hessianProduct( heff, m, g0, v, n, Kv, m1, H1, tq1 )
+    subroutine hessianProduct( heff, m, g0, v, n, Kv, m1, H1, tq1, w, vKv )
     procedure(heff_fct) :: heff
     real,dimension(:),intent(in) :: m, g0, v
     integer,intent(in) :: n
     real,dimension(:),intent(out) :: Kv
     real,dimension(:),intent(inout) :: m1, H1, tq1   !> Work arrays (3n): the displaced state, its field and its torque
-    real :: eps, vmax, tqmax
+    real,dimension(:),intent(in) :: w                !> Weight of every vector in the inner product (n)
+    real,intent(out) :: vKv                          !> The weighted inner product of v and K v
+    real,dimension(:),allocatable :: part
+    real :: eps, vmax, tqmax, s, d
+    integer :: i, c, nb, lo, hi
 
-    vmax = sqrt( maxval( v(1:n)**2 + v(n+1:2*n)**2 + v(2*n+1:3*n)**2 ) )
+    nb = nBlocks( n )
+    allocate( part(nb) )
+    do c = 1, nb
+        lo = (c-1) * par_grain + 1
+        hi = min( c * par_grain, n )
+        !$omp task default(shared) firstprivate(c, lo, hi) private(i, s)
+        s = 0.0
+        do i = lo, hi
+            s = max( s, v(i)**2 + v(n+i)**2 + v(2*n+i)**2 )
+        end do
+        part(c) = s
+        !$omp end task
+    end do
+    !$omp taskwait
+    vmax = sqrt( maxval( part ) )
     if ( vmax .le. tiny(1.0) ) then
         Kv = 0.0
+        vKv = 0.0
+        deallocate( part )
         return
     endif
     eps = eig_step / vmax
-    m1 = m + eps * v
-    call normalizeVectors( m1, n )
+    !The displaced state, renormalised
+    do c = 1, nb
+        lo = (c-1) * par_grain + 1
+        hi = min( c * par_grain, n )
+        !$omp task default(shared) firstprivate(lo, hi) private(i, s)
+        do i = lo, hi
+            m1(i)     = m(i)     + eps * v(i)
+            m1(n+i)   = m(n+i)   + eps * v(n+i)
+            m1(2*n+i) = m(2*n+i) + eps * v(2*n+i)
+            s = sqrt( m1(i)**2 + m1(n+i)**2 + m1(2*n+i)**2 )
+            m1(i)     = m1(i) / s
+            m1(n+i)   = m1(n+i) / s
+            m1(2*n+i) = m1(2*n+i) / s
+        end do
+        !$omp end task
+    end do
+    !$omp taskwait
     call heff( m1, H1 )
-    !The gradient at m1 is written straight into Kv, which then becomes the difference quotient
+    !The gradient at m1 is written straight into Kv, which then becomes the difference quotient,
+    !projected onto the tangent space of m
     call torqueAndGradient( m1, H1, n, tq1, Kv, tqmax )
-    Kv = ( Kv - g0 ) / eps
-    call projectTangent( m, Kv, n )
+    do c = 1, nb
+        lo = (c-1) * par_grain + 1
+        hi = min( c * par_grain, n )
+        !$omp task default(shared) firstprivate(c, lo, hi) private(i, s, d)
+        s = 0.0
+        do i = lo, hi
+            Kv(i)     = ( Kv(i)     - g0(i) ) / eps
+            Kv(n+i)   = ( Kv(n+i)   - g0(n+i) ) / eps
+            Kv(2*n+i) = ( Kv(2*n+i) - g0(2*n+i) ) / eps
+            d = m(i) * Kv(i) + m(n+i) * Kv(n+i) + m(2*n+i) * Kv(2*n+i)
+            Kv(i)     = Kv(i)     - d * m(i)
+            Kv(n+i)   = Kv(n+i)   - d * m(n+i)
+            Kv(2*n+i) = Kv(2*n+i) - d * m(2*n+i)
+            s = s + w(i) * ( v(i) * Kv(i) + v(n+i) * Kv(n+i) + v(2*n+i) * Kv(2*n+i) )
+        end do
+        part(c) = s
+        !$omp end task
+    end do
+    !$omp taskwait
+    vKv = sum( part )
+    deallocate( part )
     end subroutine hessianProduct
 
     !>-----------------------------------------
@@ -726,10 +947,10 @@ module EnergyMinimizer
 
     real(lanczos_kind),dimension(:,:),allocatable :: V   !> Lanczos vectors in tangent coordinates (2n x nb)
     real,dimension(:,:),allocatable :: T, Tw, Z
-    real,dimension(:),allocatable :: rt, ev, row
+    real,dimension(:),allocatable :: rt, ev
     integer,dimension(:),allocatable :: idx
-    real :: nrm, resid, c, lambda_prev, alpha, beta, s
-    integer :: j, jb, i, p, q, jmin, nb, n_kept, k
+    real :: nrm, resid, c, c_next, c_prev, lambda_prev, alpha, beta
+    integer :: j, jb, i, p, q, jmin, nb, n_kept, k, i_prev
 
     !r: the start vector, then the current Lanczos vector in 3n; rt: the new one in tangent coordinates
     !T: the Hessian projected on the basis (tridiagonal until a restart)
@@ -765,9 +986,7 @@ module EnergyMinimizer
         return
     endif
     call tangentPack( m, r, n, rt )
-    do p = 1, 2*n
-        V(p,1) = real( rt(p) / nrm, lanczos_kind )
-    end do
+    call lanczosStore( rt, nrm, n, V, 1 )
 
     jb = 1       !Column of the current Lanczos vector
     n_kept = 0   !Ritz vectors the last restart kept in the columns before it
@@ -775,20 +994,25 @@ module EnergyMinimizer
         !The product is taken with the stored vector itself, so that alpha and the recurrence refer
         !to exactly the vector the basis holds
         call tangentUnpackStored( m, V(:,jb), n, r )
-        call hessianProduct( heff, m, g0, r, n, Kv, m1, H1, tq1 )
-        alpha = wdot( r, Kv )
+        call hessianProduct( heff, m, g0, r, n, Kv, m1, H1, tq1, w, alpha )
         T(jb,jb) = alpha
-        !Packing drops the normal component, i.e. it is also the projection onto the tangent space
-        call tangentPack( m, Kv, n, rt )
-        rt = rt - alpha * V(:,jb)
-        !The three-term recurrence; right after a restart the new vector couples to every kept
-        !Ritz vector instead, which the reorthogonalisation below takes out
-        if ( jb .gt. n_kept + 1 ) rt = rt - T(jb-1,jb) * V(:,jb-1)
+        !The new vector in tangent coordinates (packing drops the normal component, i.e. it is
+        !also the projection onto the tangent space) less the three-term recurrence; right after
+        !a restart it couples to every kept Ritz vector instead, which the reorthogonalisation
+        !takes out. Then Gram-Schmidt against the whole basis: each pass subtracts the
+        !component along one vector and forms the product with the next (see lanczosSweep).
+        i_prev = 0
+        c_prev = 0.0
+        if ( jb .gt. n_kept + 1 ) then
+            i_prev = jb - 1
+            c_prev = T(jb-1,jb)
+        endif
+        call lanczosSweep( m, Kv, w, n, V, rt, .true., jb, alpha, i_prev, c_prev, 1, c )
         do i = 1, jb
-            c = wdotT( V(:,i), rt )
-            rt = rt - c * V(:,i)
+            call lanczosSweep( m, Kv, w, n, V, rt, .false., i, c, 0, 0.0, merge( i+1, 0, i .lt. jb ), c_next )
+            c = c_next
         end do
-        beta = sqrt( wdotTT( rt, rt ) )
+        beta = sqrt( c )
 
         !Lowest eigenpair of the projected Hessian
         allocate( Tw(jb,jb), Z(jb,jb), ev(jb) )
@@ -814,10 +1038,7 @@ module EnergyMinimizer
         lambda_prev = lambda
         if ( ok .or. j .eq. maxit ) then
             !Ritz vector of the lowest eigenvalue, summed in tangent coordinates in double precision
-            rt = 0.0
-            do i = 1, jb
-                rt = rt + Z(i,jmin) * V(:,i)
-            end do
+            call lanczosCombine( V, Z(:,jmin), jb, n, rt )
             call tangentUnpack( m, rt, n, u )
             deallocate( Tw, Z, ev )
             exit
@@ -825,15 +1046,13 @@ module EnergyMinimizer
         if ( jb .lt. nb ) then
             T(jb,jb+1) = beta
             T(jb+1,jb) = beta
-            do p = 1, 2*n
-                V(p,jb+1) = real( rt(p) / beta, lanczos_kind )
-            end do
+            call lanczosStore( rt, beta, n, V, jb+1 )
             jb = jb + 1
         else
             !The basis is full: keep the k lowest Ritz vectors, formed in place row by row, and
             !put the next Lanczos vector after them
             k = max( 1, min( eig_keep, nb - 1 ) )
-            allocate( idx(nb), row(nb) )
+            allocate( idx(nb) )
             do i = 1, nb
                 idx(i) = i
             end do
@@ -843,24 +1062,14 @@ module EnergyMinimizer
                 idx(i) = idx(q)
                 idx(q) = p
             end do
-            do p = 1, 2*n
-                row = V(p,:)
-                do i = 1, k
-                    s = 0.0
-                    do q = 1, nb
-                        s = s + row(q) * Z(q,idx(i))
-                    end do
-                    V(p,i) = real( s, lanczos_kind )
-                end do
-                V(p,k+1) = real( rt(p) / beta, lanczos_kind )
-            end do
+            call lanczosRestart( V, Z, idx, k, nb, n, rt, beta )
             T = 0.0
             do i = 1, k
                 T(i,i) = ev(idx(i))
                 T(i,k+1) = beta * Z(nb,idx(i))
                 T(k+1,i) = T(i,k+1)
             end do
-            deallocate( idx, row )
+            deallocate( idx )
             n_kept = k
             jb = k + 1
         endif
@@ -875,20 +1084,6 @@ module EnergyMinimizer
         real,dimension(:),intent(in) :: a, b
         wdot = sum( w * ( a(1:n) * b(1:n) + a(n+1:2*n) * b(n+1:2*n) + a(2*n+1:3*n) * b(2*n+1:3*n) ) )
         end function wdot
-
-        !> The same in tangent coordinates (the tangent basis of each vector is orthonormal), for a
-        !> stored Lanczos vector a and a vector b in double precision
-        real function wdotT( a, b )
-        real(lanczos_kind),dimension(:),intent(in) :: a
-        real,dimension(:),intent(in) :: b
-        wdotT = sum( w * ( a(1:n) * b(1:n) + a(n+1:2*n) * b(n+1:2*n) ) )
-        end function wdotT
-
-        !> The same for two vectors in double precision
-        real function wdotTT( a, b )
-        real,dimension(:),intent(in) :: a, b
-        wdotTT = sum( w * ( a(1:n) * b(1:n) + a(n+1:2*n) * b(n+1:2*n) ) )
-        end function wdotTT
 
     end subroutine lowestEigenpair
 
