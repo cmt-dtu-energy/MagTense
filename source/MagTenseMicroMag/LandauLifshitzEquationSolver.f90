@@ -421,7 +421,22 @@
     !One slot: the field loops move the result of each applied field into gb_solution%M_out before
     !the next field is relaxed, so a slot per field would only hold every saved state a second time
     allocate(M_out(3*ntot,nt,1))
-    allocate(gb_solution%M_out(size(gb_problem%t),ntot,nt_Hext,3))
+    !The states handed back: every output time of every applied field, or, to save memory, only
+    !the last output time of every field or of the last field (saveM). A fields-returning run
+    !needs them all.
+    if ( gb_problem%useReturnHall .eq. useReturnHallTrue ) gb_problem%saveM = saveMAll
+    select case ( gb_problem%saveM )
+    case ( saveMFinal )
+        allocate(gb_solution%M_out(1,ntot,nt_Hext,3))
+    case ( saveMLast )
+        allocate(gb_solution%M_out(1,ntot,1,3))
+    case default
+        gb_problem%saveM = saveMAll
+        allocate(gb_solution%M_out(size(gb_problem%t),ntot,nt_Hext,3))
+    end select
+    if ( allocated(gb_solution%M_avg) ) deallocate( gb_solution%M_avg )
+    allocate( gb_solution%M_avg(nt_Hext,3) )
+    gb_solution%M_avg = 0.
     !Zero the returned arrays rather than relying on the solve loop to fill them. With
     !dummy_run set that loop is skipped entirely and these were copied out to the caller as
     !whatever happened to be in memory. It also covers the adaptive solver, which fills only
@@ -599,11 +614,9 @@
           call predictorRecord( gb_problem%Hext(i,2:4), M_out(:,nt,1), gb_solution%min_status(i), ntot )
 
           !Store the solution
-          gb_solution%M_out(:,:,i,1) =  transpose( M_out(1:ntot,:,1) )
-          gb_solution%M_out(:,:,i,2) =  transpose( M_out((ntot+1):2*ntot,:,1) )
-          gb_solution%M_out(:,:,i,3) =  transpose( M_out((2*ntot+1):3*ntot,:,1)  )
+          call storeFieldState( M_out(:,:,1), ntot, nt, i )
 
-          call StoreHeffComponents ( gb_problem, gb_solution )
+          call StoreHeffComponents ( gb_problem, gb_solution, M_out(:,:,1) )
       enddo
 
       gb_problem%nHextAccepted = nt_Hext
@@ -718,10 +731,8 @@
       m_accepted = M_out(:,nt,1)
       gb_problem%m0 = m_accepted
       call predictorRecord( H_current, m_accepted, gb_solution%min_status(i_acc), ntot )
-      gb_solution%M_out(:,:,i_acc,1) =  transpose( M_out(1:ntot,:,1) )
-      gb_solution%M_out(:,:,i_acc,2) =  transpose( M_out((ntot+1):2*ntot,:,1) )
-      gb_solution%M_out(:,:,i_acc,3) =  transpose( M_out((2*ntot+1):3*ntot,:,1)  )
-      call StoreHeffComponents ( gb_problem, gb_solution )
+      call storeFieldState( M_out(:,:,1), ntot, nt, i_acc )
+      call StoreHeffComponents ( gb_problem, gb_solution, M_out(:,:,1) )
 
       n_reject = 0
       n_reject_total = 0
@@ -886,11 +897,9 @@
           gb_problem%Hext(i_acc,1) = 0.0_DP
           gb_problem%Hext(i_acc,2:4) = H_current
 
-          gb_solution%M_out(:,:,i_acc,1) =  transpose( M_out(1:ntot,:,1) )
-          gb_solution%M_out(:,:,i_acc,2) =  transpose( M_out((ntot+1):2*ntot,:,1) )
-          gb_solution%M_out(:,:,i_acc,3) =  transpose( M_out((2*ntot+1):3*ntot,:,1)  )
+          call storeFieldState( M_out(:,:,1), ntot, nt, i_acc )
 
-          call StoreHeffComponents ( gb_problem, gb_solution )
+          call StoreHeffComponents ( gb_problem, gb_solution, M_out(:,:,1) )
 
           H_remaining = gb_problem%H_end - H_current
           reached_end = sqrt(sum(H_remaining**2)) <= max(1.0e-10_DP * H_distance, 1.0e-9_DP)
@@ -1643,10 +1652,33 @@
     !> @param[in] problem the specification of the problem
     !> @param[in] solution the solution structure where the fields are stored
     !---------------------------------------------------------------------------    
-    subroutine StoreHeffComponents ( problem, solution )
+    !>-----------------------------------------
+    !> Stores the states of the applied field just relaxed in gb_solution%M_out, as many of them
+    !> as gb_problem%saveM asks for. M_i (3*ntot, nt) is the solver's buffer for that field.
+    !>-----------------------------------------
+    subroutine storeFieldState( M_i, ntot, nt, i_field )
+    real(DP),dimension(:,:),intent(in) :: M_i
+    integer,intent(in) :: ntot, nt, i_field
+    integer :: c, i_slot
+
+    select case ( gb_problem%saveM )
+    case ( saveMFinal, saveMLast )
+        i_slot = merge( i_field, 1, gb_problem%saveM .eq. saveMFinal )
+        do c = 1, 3
+            gb_solution%M_out(1,:,i_slot,c) = M_i((c-1)*ntot+1:c*ntot,nt)
+        end do
+    case default
+        do c = 1, 3
+            gb_solution%M_out(:,:,i_field,c) = transpose( M_i((c-1)*ntot+1:c*ntot,:) )
+        end do
+    end select
+    end subroutine storeFieldState
+
+    subroutine StoreHeffComponents ( problem, solution, M_i )
     type(MicroMagProblem),intent(in) :: problem
     type(MicroMagSolution),intent(inout) :: solution
-    integer :: i,j,nt,ntot,j_start
+    real(DP),dimension(:,:),intent(in) :: M_i           !> The solver's buffer (3*ntot, nt) with the states of the field just relaxed
+    integer :: i,j,nt,ntot,j_start,c
     real(DP),dimension(:),allocatable :: m
     real(DP),dimension(5) :: E4
     integer, save :: itimer = 0
@@ -1663,7 +1695,9 @@
 
     i = gb_solution%HextInd
     nt = size( gb_problem%t )
-    ntot = size( gb_solution%M_out, 2 )
+    !The states are read from the solver's buffer, which holds the field just relaxed:
+    !gb_solution%M_out need not keep every output time (saveM)
+    ntot = size( M_i, 1 ) / 3
     if ( problem%useReturnHall .eq. useReturnHallTrue ) then
         j_start = 1
     else
@@ -1673,13 +1707,18 @@
 
     do j=j_start,nt
         !Calculate the effective field for the values where the magnetization is known
-        m(1:ntot)          = gb_solution%M_out(j,:,i,1)
-        m(ntot+1:2*ntot)   = gb_solution%M_out(j,:,i,2)
-        m(2*ntot+1:3*ntot) = gb_solution%M_out(j,:,i,3)
+        m = M_i(:,j)
         call computeHeff( gb_solution%t_out(j), m )
 
         call computeEnergies( gb_problem, gb_solution, E4, splitDMI=.true. )
         gb_solution%E_out(j,i,:) = E4
+
+        !The volume-averaged magnetization of the final state (computeEnergies filled gb_cellVol)
+        if ( j .eq. nt ) then
+            do c = 1, 3
+                gb_solution%M_avg(i,c) = sum( gb_problem%Ms * gb_cellVol * m((c-1)*ntot+1:c*ntot) ) / sum( gb_cellVol )
+            end do
+        endif
 
         if (gb_problem%useReturnHall .eq. useReturnHallTrue) then
 !Store the components of the effective field

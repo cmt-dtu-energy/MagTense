@@ -536,7 +536,8 @@ module FortranToPythonIO
         sot_J, sot_theta, sot_xi, sot_tF, sot_n, sot_nt, sot_profile, sot_sigma, &
         stt_J, stt_P, stt_beta, stt_nt, stt_profile, &
         slonc_J, slonc_fixed, slonc_P, slonc_lambda, slonc_epsp, slonc_d, slonc_nt, slonc_prof, &
-        E_out, n_feval, min_iter, min_torque, min_status, min_eig, Hext_acc, &
+        E_out, n_feval, min_iter, min_torque, min_status, min_eig, Hext_acc, M_avg, &
+        save_m, nt_m, nt_Hext_m, &
         n_pts, n_abc, n_ele, n_k0arr, n_crys, n_dmi, n_dmib, n_sot, n_sots, n_stt, n_slonc, n_sloncf )
 
         !nt_Hext is the number of rows in the Hext array; nt_Hext_out is the third extent of the
@@ -629,7 +630,13 @@ module FortranToPythonIO
 
         real(8),dimension(nt),intent(in) :: t
         real(8),dimension(nt),intent(out) :: t_out
-        real(8),dimension(nt,ntot,nt_Hext_out,3),intent(out) :: M_mm
+        !> Which states M_mm returns (MicroMagProblem%saveM: 0 all, 1 the last output time of every
+        !> applied field, 2 only the last output time of the last applied field) and its matching
+        !> extents: (nt, nt_Hext_out), (1, nt_Hext_out) and (1, 1).
+        integer(4), intent(in) :: save_m, nt_m, nt_Hext_m
+        real(8),dimension(nt_m,ntot,nt_Hext_m,3),intent(out) :: M_mm
+        !> Volume average of Ms*m at the last output time of each applied field [A/m]
+        real(8),dimension(nt_Hext_out,3),intent(out) :: M_avg
         real(8),dimension(nt_h,ntot_h,nt_Hext_h,3),intent(out) :: H_exc, H_ext, H_dem, H_ani
         integer(4),intent(out) :: n_Hext_accepted
         !> The applied field (x, y, z) of every field step [A/m]: the accepted steps of an adaptive
@@ -811,6 +818,7 @@ module FortranToPythonIO
 
         !The exchange matrix is only kept for the caller when room for it was reserved
         problem%returnExchMat = ( exch_presize .gt. 0 )
+        problem%saveM = save_m
         call SolveLandauLifshitzEquation( problem, solution )
 
         !The solver sizes these by the number of applied fields it allocated, which matches
@@ -832,7 +840,15 @@ module FortranToPythonIO
 
 
         t_out = solution%t_out
+        if ( size(M_mm) .ne. size(solution%M_out) ) then
+            error stop 'runMicroMagSimulation: the extents of the returned M do not match save_m'
+        endif
         M_mm = solution%M_out
+        !The caller has its copy now
+        deallocate( solution%M_out )
+        M_avg = 0.
+        n_copy = min( size(solution%M_avg, 1), nt_Hext_out )
+        M_avg(1:n_copy,:) = solution%M_avg(1:n_copy,:)
         pts = solution%pts
 
         !solution%H_* are only allocated at the full (nt, ntot, nt_Hext, 3) size when
@@ -906,6 +922,7 @@ module FortranToPythonIO
         H_ani(:,:,:,:) = 0.
         n_Hext_accepted = 0
         Hext_acc = 0.
+        M_avg = 0.
         E_out = 0.
         n_feval = 0
         min_iter = 0

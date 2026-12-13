@@ -535,6 +535,8 @@ module ExchangeUniform
                 stat = mkl_sparse_d_add (SPARSE_OPERATION_NON_TRANSPOSE, d2dz2%A, const, tmp, A)       
                 deallocate(d2dz2%values,d2dz2%cols,d2dz2%rows_start,d2dz2%rows_end)
                 stat = mkl_sparse_destroy (d2dz2%A)
+                !The x+y sum is only an intermediate here
+                stat = mkl_sparse_destroy (tmp)
             else
                 !nx+ny
                 call displayGUIMessage( 'Exchange in x,y' )

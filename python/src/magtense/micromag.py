@@ -75,6 +75,14 @@ class MicromagProblem:
             see exch_meth for unstructured grids). The default None returns an empty matrix,
             which saves about 300 bytes per cell (the copy kept in the solver and the three
             output arrays).
+        save_m: Which magnetization states are returned (and held in memory, twice, while the
+            solver runs): 'all' (default) every output time of every applied field, shape
+            (nt, ntot, nt_h_ext, 3); 'final' the last output time of every applied field,
+            (1, ntot, nt_h_ext, 3); 'last' only the last output time of the last applied field,
+            (1, ntot, 1, 3). Each state costs 24 bytes per cell in the solver and again in the
+            returned array, and an adaptive hysteresis run reserves max_steps + 1 fields, so
+            'last' is the choice for large grids; the hysteresis loop is then in ``M_avg``.
+            usereturnhall needs 'all' and overrides this.
         exch_nval: Number of values in the exchange operator matrix.
         exch_nrow: Number of rows in the exchange operator matrix.
         exch_meth: Exchange operator of an unstructured grid ('tetrahedron', 'unstructuredPrisms').
@@ -309,6 +317,7 @@ class MicromagProblem:
             # Set it to True to have run_simulation return H_exc/H_ext/H_dem/H_ani; leaving it
             # off also avoids allocating four more (nt, ntot, nt_h_ext, 3) arrays.
             usereturnhall: bool = False,
+            save_m: str = "all",
             N_ave: tuple[int] = (1, 1, 1),
             t_alpha: np.ndarray = np.zeros(1),  # noqa: B008
             alpha_fct=lambda t: np.atleast_2d(t).T * 0,
@@ -567,6 +576,12 @@ class MicromagProblem:
         self.usedemag = int(usedemag)
         self.useavgn = int(useavgn)
         self.usereturnhall = int(usereturnhall)
+        if save_m not in ("all", "final", "last"):
+            raise ValueError("save_m must be 'all', 'final' or 'last'")
+        self.save_m = save_m
+        #: Volume average of Ms*m [A/m] at the final state of every applied field of the last run,
+        #: shape (nt_h_ext, 3). Available with every save_m.
+        self.M_avg = None
         self.N_ave = np.array(N_ave, dtype=np.int32, order="F")
 
 
@@ -1324,14 +1339,25 @@ class MicromagProblem:
             return {"nt_h": int(nt), "ntot_h": int(self.ntot), "nt_hext_h": int(nt_h_ext_out)}
         return {"nt_h": 1, "ntot_h": 1, "nt_hext_h": 1}
 
+    def _m_output_extents(self, nt: int, nt_h_ext_out: int) -> dict:
+        """The save_m code and the matching extents of the returned magnetization array."""
+        mode = "all" if self.usereturnhall else self.save_m
+        if mode == "final":
+            return {"save_m": 1, "nt_m": 1, "nt_hext_m": int(nt_h_ext_out)}
+        if mode == "last":
+            return {"save_m": 2, "nt_m": 1, "nt_hext_m": 1}
+        return {"save_m": 0, "nt_m": int(nt), "nt_hext_m": int(nt_h_ext_out)}
+
     def _store_diagnostics(self, result: list, n_accepted: int | None = None) -> None:
-        """Pop the seven trailing outputs off a Fortran result list onto the problem.
+        """Pop the eight trailing outputs off a Fortran result list onto the problem.
 
         The Fortran entry point returns E_out, n_feval, min_iter, min_torque, min_status, min_eig and
-        the applied fields of every step after the historical outputs. They are kept off the returned list so that its layout, which
+        the applied fields and the average magnetization of every step after the historical outputs. They are kept off the returned list so that its layout, which
         callers index by position, does not change. For an adaptive run only the accepted field
         steps are kept.
         """
+        M_avg = np.asarray(result.pop())
+        self.M_avg = M_avg[:n_accepted] if n_accepted is not None else M_avg
         H_ext_applied = np.asarray(result.pop())
         self.H_ext_applied = H_ext_applied[:n_accepted] if n_accepted is not None else H_ext_applied
         min_eig = np.asarray(result.pop())
@@ -1517,6 +1543,7 @@ class MicromagProblem:
             nt_hext=nt_h_ext,
             nt_hext_out = nt_h_ext_out,
             **self._field_output_extents(nt, nt_h_ext_out),
+            **self._m_output_extents(nt, nt_h_ext_out),
             hext=h_ext,
             nt=nt,
             t=np.linspace(0, t_end, nt),
@@ -1702,6 +1729,7 @@ class MicromagProblem:
             nt_hext=nt_h_ext,
             nt_hext_out = nt_h_ext_out,
             **self._field_output_extents(self.nt, nt_h_ext_out),
+            **self._m_output_extents(self.nt, nt_h_ext_out),
             hext=H_ext,
             nt=self.nt,
             t=self.t,
@@ -1937,6 +1965,7 @@ class MicromagProblem:
             nt_hext=nt_h_ext,
             nt_hext_out=nt_h_ext_out,
             **self._field_output_extents(self.nt, nt_h_ext_out),
+            **self._m_output_extents(self.nt, nt_h_ext_out),
             hext=h_ext,
             nt=self.nt,
             t=self.t,
