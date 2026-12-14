@@ -301,6 +301,8 @@ contains
         character(len=*), intent(out) :: message
 #if USE_CDFMM
         integer(c_int) :: cdfmm_ierr
+        integer :: i, n, c, lo, hi
+        integer, parameter :: grain = 16384
 #endif
 
         ierr = 0
@@ -321,10 +323,25 @@ contains
         end if
 
         ! dip-fmm consumes total magnetic moment m_i = V_i * Ms_i * mhat_i (per-cell
-        ! volumes, set when the plan was created).
-        moment_x = real(solution%Mx * problem%Ms * cell_volume, c_float)
-        moment_y = real(solution%My * problem%Ms * cell_volume, c_float)
-        moment_z = real(solution%Mz * problem%Ms * cell_volume, c_float)
+        ! volumes, set when the plan was created). The solver calls this from the master
+        ! thread of its parallel region, so the pass over the cells is split into blocks,
+        ! each an OpenMP task for the other threads (explicit tasks, as for the solver's
+        ! own loops over the cells; outside a parallel region they run at once). The task
+        ! group waits for these blocks only, not for the other field terms.
+        n = size(moment_x)
+        !$omp taskgroup
+        do c = 1, max(1, (n + grain - 1) / grain)
+            lo = (c - 1) * grain + 1
+            hi = min(c * grain, n)
+            !$omp task default(shared) firstprivate(lo, hi) private(i)
+            do i = lo, hi
+                moment_x(i) = real(solution%Mx(i) * problem%Ms(i) * cell_volume(i), c_float)
+                moment_y(i) = real(solution%My(i) * problem%Ms(i) * cell_volume(i), c_float)
+                moment_z(i) = real(solution%Mz(i) * problem%Ms(i) * cell_volume(i), c_float)
+            end do
+            !$omp end task
+        end do
+        !$omp end taskgroup
 
         ! cdfmm_evaluate already returns H=-grad(phi) with G=1/(4*pi*r).
         call cdfmm_evaluate( &

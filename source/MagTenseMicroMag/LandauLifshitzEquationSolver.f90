@@ -3123,21 +3123,50 @@ end subroutine updateDemagfieldDipFmm
     type(MicroMagProblem),intent(in) :: problem         !> Problem data structure
     type(MicroMagSolution),intent(inout) :: solution    !> Solution data structure
 
-    integer :: ntot
+    integer :: ntot, i, c, lo, hi, nblocks
     real(DP),dimension(3) :: Mavg                       !> Average magnetisation
+    real(DP),dimension(:,:),allocatable :: Mblock       !> Sum of the magnetisation over each block of cells
 
     ntot = problem%grid%nx * problem%grid%ny * problem%grid%nz
+    nblocks = cellBlocks(ntot)
+    allocate( Mblock(3,nblocks) )
 
     ! Get average magnetisation
     ! Average across micromagnetic cells, then multiply by the volume fraction of the cells so
     ! non-magnetic regions are included in the volume average. Assumes all cells have the same volume.
-    Mavg(1) = sum(solution%Mx)/ntot * problem%VfracOcc
-    Mavg(2) = sum(solution%My)/ntot * problem%VfracOcc
-    Mavg(3) = sum(solution%Mz)/ntot * problem%VfracOcc
+    ! Both passes over the cells run in blocks as tasks (see splitState); the task groups wait
+    ! for these blocks only, not for the tasks of the other field terms.
+    !$omp taskgroup
+    do c = 1, nblocks
+        lo = (c-1) * par_grain + 1
+        hi = min( c * par_grain, ntot )
+        !$omp task default(shared) firstprivate(c, lo, hi)
+        Mblock(1,c) = sum(solution%Mx(lo:hi))
+        Mblock(2,c) = sum(solution%My(lo:hi))
+        Mblock(3,c) = sum(solution%Mz(lo:hi))
+        !$omp end task
+    end do
+    !$omp end taskgroup
+    Mavg = 0.0_DP
+    do c = 1, nblocks
+        Mavg = Mavg + Mblock(:,c)
+    end do
+    Mavg = Mavg/ntot * problem%VfracOcc
 
-    solution%HmX = solution%HmX + problem%Kxx_shape * Mavg(1) * problem%Mfact + problem%Kxy_shape * Mavg(2) * problem%Mfact + problem%Kxz_shape * Mavg(3) * problem%Mfact
-    solution%HmY = solution%HmY + problem%Kxy_shape * Mavg(1) * problem%Mfact + problem%Kyy_shape * Mavg(2) * problem%Mfact + problem%Kyz_shape * Mavg(3) * problem%Mfact
-    solution%HmZ = solution%HmZ + problem%Kxz_shape * Mavg(1) * problem%Mfact + problem%Kyz_shape * Mavg(2) * problem%Mfact + problem%Kzz_shape * Mavg(3) * problem%Mfact
+    !$omp taskgroup
+    do c = 1, nblocks
+        lo = (c-1) * par_grain + 1
+        hi = min( c * par_grain, ntot )
+        !$omp task default(shared) firstprivate(lo, hi) private(i)
+        do i = lo, hi
+            solution%HmX(i) = solution%HmX(i) + problem%Kxx_shape(i) * Mavg(1) * problem%Mfact(i) + problem%Kxy_shape(i) * Mavg(2) * problem%Mfact(i) + problem%Kxz_shape(i) * Mavg(3) * problem%Mfact(i)
+            solution%HmY(i) = solution%HmY(i) + problem%Kxy_shape(i) * Mavg(1) * problem%Mfact(i) + problem%Kyy_shape(i) * Mavg(2) * problem%Mfact(i) + problem%Kyz_shape(i) * Mavg(3) * problem%Mfact(i)
+            solution%HmZ(i) = solution%HmZ(i) + problem%Kxz_shape(i) * Mavg(1) * problem%Mfact(i) + problem%Kyz_shape(i) * Mavg(2) * problem%Mfact(i) + problem%Kzz_shape(i) * Mavg(3) * problem%Mfact(i)
+        end do
+        !$omp end task
+    end do
+    !$omp end taskgroup
+    deallocate( Mblock )
 
     end subroutine applyShapeCorrection
 
