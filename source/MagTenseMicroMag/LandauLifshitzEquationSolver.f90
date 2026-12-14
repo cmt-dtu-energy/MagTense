@@ -51,6 +51,17 @@
     real(DP),dimension(:),allocatable :: gb_cellVol             !>Cell volumes [m^3], filled on first use by computeEnergies
     type(DemagConvolutionPlan) :: gb_demagConv                  !>FFT kernel of the demag convolution (DemagApproximationConvolution only)
     integer :: n_feval_count = 0                                !>Effective-field evaluations since the last reset (see relaxAtField)
+    !>The energy terms that the minimizer's field evaluation formed in the pass that summed the field
+    !>(see fieldSumAndEnergies), valid until the next field evaluation that does not form them
+    real(DP),dimension(5) :: gb_E_fused = 0.0_DP
+    logical :: gb_E_fused_valid = .false.
+    !>Which anisotropy term the problem has, found on first use in a solve: -1 not yet known, 0 none,
+    !>1 uniaxial (K0), 2 the general expansion (Kfact_arr)
+    integer :: gb_aniso_kind = -1
+    !>The uniform applied field that HhX/HhY/HhZ were last filled with (static solvers); the fill is
+    !>skipped while the field has not changed
+    real(DP),dimension(3) :: gb_hext_filled = 0.0_DP
+    logical :: gb_hext_filled_valid = .false.
     !>History of the secant predictor (min_predictor): the two most recent converged equilibria and
     !>the applied fields they were found at. pred_n counts how many of the two slots are filled.
     real(DP),dimension(:),allocatable :: pred_m1, pred_m2      !>Last and second-last converged equilibrium
@@ -82,6 +93,7 @@
     private :: gb_metric_w,gb_abort_dM,gb_abort_ref,gb_exch_gpu,gb_dmi_gpu,gb_demag_gpu,par_grain,gb_exch_diag
     private :: gb_exch_host_released
     private :: gb_stt_ptr,gb_stt_col,gb_stt_val
+    private :: gb_E_fused,gb_E_fused_valid,gb_aniso_kind,gb_hext_filled,gb_hext_filled_valid
 
     contains
     
@@ -134,6 +146,10 @@
     !end of this routine, so release any module work arrays it left behind before starting
     if ( allocated(crossX) ) deallocate( crossX, crossY, crossZ, HeffX, HeffY, HeffZ, HeffX2, HeffY2, HeffZ2 )
     if ( allocated(gb_cellVol) ) deallocate( gb_cellVol )
+    !What the previous solve in this process found out about its own problem
+    gb_E_fused_valid = .false.
+    gb_aniso_kind = -1
+    gb_hext_filled_valid = .false.
     call freeDemagConvolution( gb_demagConv ) ! edit by Juliane, jbjbu@dtu.dk
 #if USE_CUDA
     if ( gb_demag_gpu ) call cudaDemagConvDestroy()
@@ -1186,21 +1202,43 @@
     !> Every field evaluation in the code goes through here - the Landau-Lifshitz right-hand side, the
     !> energy minimizer and the post-processing of the returned fields - and n_feval_count counts the
     !> calls, which is what makes the cost of the two relaxation methods comparable.
+    !> With H3 (the minimizer), the effective field is returned there in the layout of m. Where the
+    !> problem allows it (see the comment at fused below) the field terms are then summed straight
+    !> into H3 in one pass over the cells, which also evaluates the uniaxial anisotropy field and the
+    !> energy terms: the per-cell arrays are several times larger than the caches, so the cost of this
+    !> routine outside the demagnetization field is the number of passes over them. The applied field
+    !> and the anisotropy field arrays of the solution are not filled in that case, and neither is
+    !> HeffX/HeffY/HeffZ; the energies are kept for minimizerEnergy.
     !> @param[in] t the time, only used by the dynamic solver to interpolate the applied field
     !> @param[in] m the magnetization, size 3*ntot
+    !> @param[inout] H3 optional, the effective field, size 3*ntot
     !>-----------------------------------------
-    subroutine computeHeff( t, m )
+    subroutine computeHeff( t, m, H3 )
         real(DP),intent(in)              :: t
         real(DP),dimension(:),intent(in) :: m
+        real(DP),dimension(:),intent(inout),optional :: H3
 
         integer :: ntot
+        logical :: fused
         integer, save :: itimer = 0, itimer_wait = 0
         call trace%begin( "computeHeff", itimer=itimer, verbose=1 )
         !------------------------------------------
         ntot = gb_problem%grid%nx * gb_problem%grid%ny * gb_problem%grid%nz
 
-        call ensureWorkArrays( ntot )
         n_feval_count = n_feval_count + 1
+        if ( gb_aniso_kind .lt. 0 ) call findAnisotropyKind( gb_problem )
+
+        !The single pass covers a field that is uniform and constant during the relaxation, no
+        !anisotropy or the uniaxial one, and no thermal field or torque terms added to the sum.
+        !Everything else takes the general route below and is copied into H3 at the end.
+        fused = .false.
+        if ( present(H3) ) then
+            fused = gb_problem%solver .eq. MicroMagSolverMinimizer .and. gb_aniso_kind .le. 1 &
+                    .and. .not. gb_problem%includeThermal &
+                    .and. .not. ( gb_problem%useSOT .or. gb_problem%useSTT .or. gb_problem%useSlonc )
+        endif
+        gb_E_fused_valid = .false.
+        if ( .not. fused ) call ensureWorkArrays( ntot )
 
         !------------- Update magnetisation (load from m)-------------
         !The loops over the cells here and in the callers are taskloops (see splitState)
@@ -1214,6 +1252,7 @@
         if ( gb_problem%useDMI .and. .not. gb_dmi_gpu ) call addDMIField( gb_problem, gb_solution )
         !$omp end task
         !-------------------------------------------------------------
+        if ( .not. fused ) then
         !-------------- add external field ---------------------------
         !$omp task untied default(shared)
         call updateExternalField( gb_problem, gb_solution, t )
@@ -1224,6 +1263,7 @@
         call updateAnisotropy(  gb_problem, gb_solution )
         !$omp end task
         !-------------------------------------------------------------
+        endif
         !-------------- add demagnetization field --------------------
                 ! NOTE - we don't run updateDemagfield as a task as this is the most expensive part
                 ! instead, we run this on the main thread and then.
@@ -1242,6 +1282,20 @@
         !$omp taskwait
         call trace%end( "dmdt_fct_taskwait", itimer=itimer_wait, verbose=1 )
         !--------------------------------------------------------------------------------------------------------------------
+        if ( fused ) then
+            !--------------- effective field into H3, anisotropy field and energies, in one pass -------------
+            if ( .not. allocated(gb_cellVol) ) then
+                allocate( gb_cellVol(ntot) )
+                call cellVolumes( gb_problem, gb_solution, gb_cellVol )
+            endif
+            call fieldSumAndEnergies( gb_aniso_kind .eq. 1, gb_problem%Hext(gb_solution%HextInd,2:4), gb_problem%Ms, gb_cellVol, &
+                    gb_problem%Kfact, gb_problem%u_ea, gb_solution%Mx, gb_solution%My, gb_solution%Mz, &
+                    gb_solution%HjX, gb_solution%HjY, gb_solution%HjZ, gb_solution%HmX, gb_solution%HmY, gb_solution%HmZ, &
+                    H3, gb_E_fused )
+            gb_E_fused_valid = .true.
+            call trace%end("computeHeff", itimer=itimer, verbose=1 )
+            return
+        endif
         !--------------- combine to get effective field, Heff -------------
         call sumFieldTerms( gb_solution%HhX, gb_solution%HjX, gb_solution%HmX, gb_solution%HkX, gb_solution%HtX, HeffX )
         call sumFieldTerms( gb_solution%HhY, gb_solution%HjY, gb_solution%HmY, gb_solution%HkY, gb_solution%HtY, HeffY )
@@ -1253,8 +1307,25 @@
         !nor the Slonczewski torque
         if ( gb_problem%useSlonc ) call addSloncField( t )
         !-------------------------------------------------------------
+        if ( present(H3) ) call joinState( HeffX, HeffY, HeffZ, H3 )
         call trace%end("computeHeff", itimer=itimer, verbose=1 )
     end subroutine computeHeff
+
+    !>-----------------------------------------
+    !> Sets gb_aniso_kind for the problem: the uniaxial K0, the general expansion or none, with the
+    !> same precedence as updateAnisotropy and computeEnergies had when each of them scanned K0 at
+    !> every call.
+    !>-----------------------------------------
+    subroutine findAnisotropyKind( problem )
+    type(MicroMagProblem),intent(in) :: problem
+    if ( any(problem%K0 .ne. 0) ) then
+        gb_aniso_kind = 1
+    else if ( allocated(problem%Kfact_arr) ) then
+        gb_aniso_kind = 2
+    else
+        gb_aniso_kind = 0
+    endif
+    end subroutine findAnisotropyKind
 
     !>-----------------------------------------
     !> @author Rasmus Bjoerk, rabj@dtu.dk, DTU, 2026
@@ -1366,10 +1437,11 @@
         endif
     endif
 
-    if ( any(problem%K0 .ne. 0) ) then
+    if ( gb_aniso_kind .lt. 0 ) call findAnisotropyKind( problem )
+    if ( gb_aniso_kind .eq. 1 ) then
         !Uniaxial: K0 (1 - (u.m)^2) per unit volume
         E(4) = uniaxialEnergySum( gb_cellVol, problem%K0, problem%u_ea, solution%Mx, solution%My, solution%Mz )
-    else if ( allocated(problem%Kfact_arr) ) then
+    else if ( gb_aniso_kind .eq. 2 ) then
         !General expansion in the local crystal frame. Kfact_arr is K0_arr/(mu0 Ms) with the cubic K1, K2
         !folded in (see ComputeAnisotropyTerm3D), so w * Kfact_arr is the coefficient in J.
         allocate( mx(ntot), my(ntot), mz(ntot), e_an(ntot) )
@@ -1400,13 +1472,17 @@
     subroutine minimizerHeff( m, H )
     real(DP),dimension(:),intent(in) :: m
     real(DP),dimension(:),intent(out) :: H
-    call computeHeff( 0.0_DP, m )
-    call joinState( HeffX, HeffY, HeffZ, H )
+    call computeHeff( 0.0_DP, m, H )
     end subroutine minimizerHeff
 
     subroutine minimizerEnergy( E )
     real(DP),dimension(5),intent(out) :: E
-    call computeEnergies( gb_problem, gb_solution, E )
+    !The field evaluation has formed the energies already when it could (see computeHeff)
+    if ( gb_E_fused_valid ) then
+        E = gb_E_fused
+    else
+        call computeEnergies( gb_problem, gb_solution, E )
+    endif
     end subroutine minimizerEnergy
 
     !>-----------------------------------------
@@ -1786,6 +1862,7 @@
         
         !External effective field
         allocate( solution%HhX(ntot), solution%HhY(ntot), solution%HhZ(ntot) )
+        gb_hext_filled_valid = .false.
         solution%HhX(:) = 0.
         solution%HhY(:) = 0.
         solution%HhZ(:) = 0.
@@ -2388,25 +2465,89 @@
     deallocate( part )
     end function uniaxialEnergySum
 
-    !> Uniaxial anisotropy field H_k = 2 Kfact A m, A the symmetric 3x3 matrix u u^T of every cell
-    subroutine uniaxialAnisotropyField( Kf, Axx, Axy, Axz, Ayy, Ayz, Azz, mx, my, mz, hx, hy, hz )
-    real(DP),dimension(:),intent(in) :: Kf, Axx, Axy, Axz, Ayy, Ayz, Azz, mx, my, mz
+    !> Uniaxial anisotropy field H_k = 2 Kfact (u . m) u with the easy axis u (n,3) of every cell.
+    !> This is 2 Kfact A m with A = u u^T; the six products of A used to be stored per cell and read
+    !> here, which was more to read than the three components of u they are made of.
+    subroutine uniaxialAnisotropyField( Kf, u, mx, my, mz, hx, hy, hz )
+    real(DP),dimension(:),intent(in) :: Kf, mx, my, mz
+    real(DP),dimension(:,:),intent(in) :: u
     real(DP),dimension(:),intent(inout) :: hx, hy, hz
     integer :: i, n, c, lo, hi
+    real(DP) :: a
     n = size(mx)
     do c = 1, cellBlocks(n)
         lo = (c-1) * par_grain + 1
         hi = min( c * par_grain, n )
-        !$omp task default(shared) firstprivate(lo, hi) private(i)
+        !$omp task default(shared) firstprivate(lo, hi) private(i, a)
         do i = lo, hi
-            hx(i) = 2. * Kf(i) * ( Axx(i) * mx(i) + Axy(i) * my(i) + Axz(i) * mz(i) )
-            hy(i) = 2. * Kf(i) * ( Axy(i) * mx(i) + Ayy(i) * my(i) + Ayz(i) * mz(i) )
-            hz(i) = 2. * Kf(i) * ( Axz(i) * mx(i) + Ayz(i) * my(i) + Azz(i) * mz(i) )
+            a = 2.0_DP * Kf(i) * ( u(i,1) * mx(i) + u(i,2) * my(i) + u(i,3) * mz(i) )
+            hx(i) = a * u(i,1)
+            hy(i) = a * u(i,2)
+            hz(i) = a * u(i,3)
         end do
         !$omp end task
     end do
     !$omp taskwait
     end subroutine uniaxialAnisotropyField
+
+    !> The effective field of the minimizer in one pass over the cells, H = H_ext + H_exc + H_dem + H_ani
+    !> in the (3n) layout, for the uniform applied field hext and, with uniaxial set, the uniaxial
+    !> anisotropy field 2 Kf (u . m) u, which is evaluated here instead of being stored first. The
+    !> same pass forms the energy terms of computeEnergies (in J, see there) from the values it has
+    !> in hand; the anisotropy energy V K0 (1 - (u.m)^2) is written as w Kf (1 - (u.m)^2) with the
+    !> weight w = mu0 Ms V of the other terms, K0 being mu0 Ms Kf.
+    subroutine fieldSumAndEnergies( uniaxial, hext, Ms, V, Kf, u, mx, my, mz, hjx, hjy, hjz, hmx, hmy, hmz, H, E )
+    logical,intent(in) :: uniaxial
+    real(DP),dimension(3),intent(in) :: hext
+    real(DP),dimension(:),intent(in) :: Ms, V, Kf, mx, my, mz, hjx, hjy, hjz
+    real(DP),dimension(:,:),intent(in) :: u
+    real(SP),dimension(:),intent(in) :: hmx, hmy, hmz
+    real(DP),dimension(:),intent(inout) :: H
+    real(DP),dimension(5),intent(out) :: E
+    real(DP),dimension(:,:),allocatable :: part
+    integer :: i, n, c, lo, hi
+    real(DP) :: w, um, a, dx, dy, dz, kx, ky, kz
+
+    n = size(mx)
+    allocate( part(4,cellBlocks(n)) )
+    do c = 1, cellBlocks(n)
+        lo = (c-1) * par_grain + 1
+        hi = min( c * par_grain, n )
+        !$omp task default(shared) firstprivate(c, lo, hi) private(i, w, um, a, dx, dy, dz, kx, ky, kz)
+        part(:,c) = 0.0_DP
+        kx = 0.0_DP
+        ky = 0.0_DP
+        kz = 0.0_DP
+        do i = lo, hi
+            w = mu0 * Ms(i) * V(i)
+            dx = real( hmx(i), DP )
+            dy = real( hmy(i), DP )
+            dz = real( hmz(i), DP )
+            if ( uniaxial ) then
+                um = u(i,1) * mx(i) + u(i,2) * my(i) + u(i,3) * mz(i)
+                a = 2.0_DP * Kf(i) * um
+                kx = a * u(i,1)
+                ky = a * u(i,2)
+                kz = a * u(i,3)
+                part(4,c) = part(4,c) + w * Kf(i) * ( 1.0_DP - um**2 )
+            endif
+            H(i)     = hext(1) + hjx(i) + dx + kx
+            H(n+i)   = hext(2) + hjy(i) + dy + ky
+            H(2*n+i) = hext(3) + hjz(i) + dz + kz
+            part(1,c) = part(1,c) + w * ( mx(i) * hjx(i) + my(i) * hjy(i) + mz(i) * hjz(i) )
+            part(2,c) = part(2,c) + w * ( mx(i) * hext(1) + my(i) * hext(2) + mz(i) * hext(3) )
+            part(3,c) = part(3,c) + w * ( mx(i) * dx + my(i) * dy + mz(i) * dz )
+        end do
+        !$omp end task
+    end do
+    !$omp taskwait
+    E(1) = -0.5_DP * sum( part(1,:) )
+    E(2) = -sum( part(2,:) )
+    E(3) = -0.5_DP * sum( part(3,:) )
+    E(4) = sum( part(4,:) )
+    E(5) = 0.0_DP
+    deallocate( part )
+    end subroutine fieldSumAndEnergies
 
     !> General anisotropy field from the expansion in the local crystal frame (see updateAnisotropy):
     !> m is rotated into the frame of cell i, the field evaluated there and rotated back
@@ -2749,9 +2890,15 @@
     
     if ( problem%solver .eq. MicroMagSolverExplicit .or. problem%solver .eq. MicroMagSolverMinimizer ) then
          !Assume the field to be constant in time (we are finding the equilibrium solution at a given applied field)
-        solution%HhX = problem%Hext(solution%HextInd,2)
-        solution%HhY = problem%Hext(solution%HextInd,3)
-        solution%HhZ = problem%Hext(solution%HextInd,4)
+         !The three arrays hold one value each, so they are only written when that value changes
+         !(initializeSolution, which allocates them, clears the flag)
+        if ( .not. gb_hext_filled_valid .or. any( gb_hext_filled .ne. problem%Hext(solution%HextInd,2:4) ) ) then
+            solution%HhX = problem%Hext(solution%HextInd,2)
+            solution%HhY = problem%Hext(solution%HextInd,3)
+            solution%HhZ = problem%Hext(solution%HextInd,4)
+            gb_hext_filled = problem%Hext(solution%HextInd,2:4)
+            gb_hext_filled_valid = .true.
+        endif
 
     elseif ( problem%solver .eq. MicroMagSolverDynamic ) then
 
@@ -2763,6 +2910,7 @@
         solution%HhX = HextX
         solution%HhY = HextY
         solution%HhZ = HextZ
+        gb_hext_filled_valid = .false.
 
     endif
 
@@ -2824,10 +2972,11 @@
     
     !Both branches loop over blocks of cells as child tasks of the task computeHeff runs this in
     !(see splitState)
-    if (any(problem%K0 .ne. 0)) then
-        call uniaxialAnisotropyField( problem%Kfact, problem%Axx, problem%Axy, problem%Axz, problem%Ayy, problem%Ayz, &
-            problem%Azz, solution%Mx, solution%My, solution%Mz, solution%Hkx, solution%Hky, solution%Hkz )
-    else if ( allocated(problem%Kfact_arr) ) then
+    if ( gb_aniso_kind .lt. 0 ) call findAnisotropyKind( problem )
+    if ( gb_aniso_kind .eq. 1 ) then
+        call uniaxialAnisotropyField( problem%Kfact, problem%u_ea, solution%Mx, solution%My, solution%Mz, &
+            solution%Hkx, solution%Hky, solution%Hkz )
+    else if ( gb_aniso_kind .eq. 2 ) then
         !General expansion. Without any anisotropy Kfact_arr is not allocated and the field stays
         !at the zeros that initializeSolution put there.
         call trace%begin( "updateAnisotropy_calc", itimer=itimer2, verbose=2 )
@@ -4089,7 +4238,7 @@ end subroutine updateDemagfieldDipFmm
     !--- updateAnisotropy and computeEnergies take a Kfact_arr that is not allocated as no general term.
     
     !The three ways of specifying the anisotropy are not combined by the code below: the uniaxial
-    !K0 is evaluated through its own Axx..Azz path in updateAnisotropy, while the cubic K1/K2 and
+    !K0 is evaluated through its own path in updateAnisotropy, while the cubic K1/K2 and
     !the general K0_arr share the Kfact_arr path. Combining K0 with either of the other two used to
     !drop the other term without saying so, so it is now rejected outright. K1/K2 and K0_arr are
     !compatible - they live in the same rotated frame - and are summed.
@@ -4105,19 +4254,13 @@ end subroutine updateDemagfieldDipFmm
         !Note: this branch deliberately does not touch problem%CrystalAxis. It used to overwrite
         !row 3 with u_ea and leave rows 1 and 2 at whatever the caller passed, which produced a
         !frame that is not orthonormal in general. Nothing read it - updateAnisotropy evaluates the
-        !uniaxial term through the Axx..Azz products below and never rotates - so the assignment
+        !uniaxial term from u_ea itself and never rotates - so the assignment
         !was dead, and a later change that did start using CrystalAxis here would have silently
         !inherited the broken frame. Building a proper frame from u_ea is only meaningful if the
         !uniaxial term ever moves onto the Kfact_arr path, which it cannot while K0 is exclusive
         !with K1/K2/K0_arr.
-        allocate(problem%Axx(ntot),problem%Axy(ntot),problem%Axz(ntot), &
-                 problem%Ayy(ntot),problem%Ayz(ntot),problem%Azz(ntot))
-        problem%Axx = problem%u_ea(:,1) * problem%u_ea(:,1)
-        problem%Axy = problem%u_ea(:,1) * problem%u_ea(:,2)
-        problem%Axz = problem%u_ea(:,1) * problem%u_ea(:,3)
-        problem%Ayy = problem%u_ea(:,2) * problem%u_ea(:,2)
-        problem%Ayz = problem%u_ea(:,2) * problem%u_ea(:,3)
-        problem%Azz = problem%u_ea(:,3) * problem%u_ea(:,3)
+        !The field is 2 Kfact (u_ea . m) u_ea, evaluated from u_ea directly (uniaxialAnisotropyField);
+        !the six products u_ea u_ea^T per cell that used to be stored here (Axx..Azz) are not needed
 
         
     else if ( hasK0arr .or. hasCubic ) then
