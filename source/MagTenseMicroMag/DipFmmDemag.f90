@@ -42,8 +42,12 @@ contains
         real(c_double), dimension(:,:), allocatable :: vertices
         real(c_double) :: root_centre(3), origin(3), unit, corner(3, 4), centroid(3)
         integer(c_int) :: cdfmm_ierr
-        integer :: ntot, i, k, split_rule
-        logical :: uniform_cells, tetrahedra
+        integer :: ntot, i, k, split_rule, depth_cells
+        logical :: uniform_cells, tetrahedra, lattice_prisms, aligned_root
+        logical :: lattice_table, lattice_fft, leaf_operators
+        character(len=:), allocatable :: note
+        integer(c_int) :: info_ierr
+        real(c_double) :: root_half
 #endif
 
         call destroyDipFmm()
@@ -248,15 +252,49 @@ contains
             hy = snap(hy / unit)
             hz = snap(hz / unit)
             cell_volume = hx * hy * hz
-            if (problem%cdfmm_tree == 0 .and. problem%cdfmm_root(4) > 0.0_DP) then
-                ! Uniform tree on a given (aligned) root: the adaptive builder with capacity 1
-                ! splits every occupied box down to cdfmm_depth, i.e. the uniform tree of that
-                ! depth on this root, with the empty boxes left out. Its leaves hold whole cells
-                ! when the root is aligned, which the bounding box of the cells does not ensure.
+            ! Equal prisms on the sites of one lattice (a voxel shape, with or without empty
+            ! sites) get the options of a uniform grid: the near field as one table of the pair
+            ! tensor by cell offset, the M2L stage and the near field on the GPU and the leaf
+            ! operators stored once. The lattice is tested here, on the snapped geometry, and
+            ! the table is then required of dip-fmm, so that plan creation fails with the
+            ! reason instead of silently storing one tensor per pair (150 kB per cell).
+            lattice_prisms = .false.
+            if (.not. uniform_cells .and. problem%cdfmm_tree == 0) then
+                lattice_prisms = on_lattice(xs, hx) .and. on_lattice(ys, hy) .and. on_lattice(zs, hz)
+            end if
+            aligned_root = problem%cdfmm_root(4) > 0.0_DP
+            if (aligned_root) then
                 root_centre = snap((real(problem%cdfmm_root(1:3), c_double) - origin) / unit)
+                root_half = snap(real(problem%cdfmm_root(4), c_double) / unit)
+            end if
+            if (lattice_prisms) then
+                options%spatial_layout = CDFMM_LAYOUT_LATTICE_TABLE
+                options%static_matrix_backend = CDFMM_STATIC_MATRIX_PORTABLE
+#if USE_CUDA
+                if (problem%useCuda == useCudaTrue) options%backend = CDFMM_BACKEND_CUDA_PARTIAL
+#endif
+                if (.not. aligned_root .and. hx(1) == hy(1) .and. hx(1) == hz(1)) then
+                    ! No root given: a cube from the lower corner of the tiles whose leaves at
+                    ! cdfmm_depth hold a whole number of cells per side, which the bounding box
+                    ! of the tiles does not ensure and the GPU near field needs.
+                    depth_cells = ceiling(max(maxval(xs) - minval(xs), maxval(ys) - minval(ys), &
+                                              maxval(zs) - minval(zs)) / hx(1) + 1.0_c_double - 1.0e-6_c_double)
+                    depth_cells = max(1, (depth_cells + 2**problem%cdfmm_depth - 1) / 2**problem%cdfmm_depth)
+                    root_half = 0.5_c_double * real(depth_cells * 2**problem%cdfmm_depth, c_double) * hx(1)
+                    root_centre = [minval(xs), minval(ys), minval(zs)] - 0.5_c_double * hx(1) + root_half
+                    aligned_root = .true.
+                end if
+            end if
+            if (problem%cdfmm_tree == 0 .and. aligned_root) then
+                ! Uniform tree on a given (aligned) root: the adaptive builder splits every
+                ! occupied box down to cdfmm_depth, i.e. the uniform tree of that depth on this
+                ! root, with the empty boxes left out. (With capacity 1 it would stop at a box
+                ! that holds a single cell and leave a coarser leaf there.) Its leaves hold
+                ! whole cells when the root is aligned, which the bounding box of the cells does
+                ! not ensure.
                 call cdfmm_create_adaptive_variable_cuboids( &
                     dip_fmm_plan, xs, ys, zs, hx, hy, hz, 1, problem%cdfmm_depth, options, cdfmm_ierr, &
-                    root_centre, snap(real(problem%cdfmm_root(4), c_double) / unit))
+                    root_centre, root_half, CDFMM_ADAPTIVE_SPLIT_FULL)
             else if (problem%cdfmm_tree >= 1) then
                 if (problem%cdfmm_root(4) > 0.0_DP) then
                     root_centre = snap((real(problem%cdfmm_root(1:3), c_double) - origin) / unit)
@@ -287,6 +325,21 @@ contains
         moment_y = 0.0_c_float
         moment_z = 0.0_c_float
         dip_fmm_active = .true.
+
+        ! Say how the near field of a plan of prisms is evaluated, and why not better.
+        if (.not. tetrahedra) then
+            call cdfmm_near_field(dip_fmm_plan, lattice_table, lattice_fft, leaf_operators, note, info_ierr)
+            if (info_ierr == CDFMM_SUCCESS) then
+                if (lattice_table) then
+                    message = 'dip-fmm near field: lattice table'
+                    if (lattice_fft) message = trim(message)//', by leaf transforms on the GPU'
+                    if (leaf_operators) message = trim(message)//', P2M and L2P on the GPU'
+                else
+                    message = 'dip-fmm near field: stored pair tensors'
+                end if
+                if (len(note) > 0) message = trim(message)//' ('//note//')'
+            end if
+        end if
 #else
         ierr = 1
         message = 'MagTense was compiled without USE_CDFMM=1'
@@ -375,6 +428,19 @@ contains
 
 #if USE_CDFMM
     !> Round to the nearest multiple of 2^-20 (exact in double for |x| < 2^32).
+    !> Whether the tiles are equal along one axis and their centres a whole number of tile
+    !> sizes apart (x and h are the snapped centres and sizes).
+    pure function on_lattice(x, h) result(yes)
+        real(c_double), dimension(:), intent(in) :: x, h
+        logical :: yes
+        real(c_double), dimension(:), allocatable :: steps
+        yes = .false.
+        if (size(x) < 1) return
+        if (any(h /= h(1))) return
+        steps = (x - x(1)) / h(1)
+        yes = all(abs(steps - anint(steps)) <= 1.0e-6_c_double)
+    end function on_lattice
+
     elemental function snap(x) result(y)
         real(c_double), intent(in) :: x
         real(c_double) :: y

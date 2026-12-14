@@ -3211,6 +3211,8 @@ end subroutine updateDemagfieldDipFmm
                 call displayGUIMessage('Falling back to the regular demag calculation')
                 problem%use_cdfmm = .false.
                 call ComputeDemagfieldTensor(problem)
+            else if (len_trim(cdfmm_message) > 0) then
+                call displayGUIMessage(trim(cdfmm_message))
             end if
         else
 #endif

@@ -19,6 +19,11 @@ cubic cells and a grid of flat cells (1 : 1 : 1/4) the test checks that
 
 For the small grid the field is also compared with the dense demagnetization tensor.
 
+A voxel shape is the same lattice with empty sites: equal prisms passed as an unstructuredPrisms
+grid. MagTense recognises the lattice and asks dip-fmm for the same table. The test takes a ball
+of cubes with one cube alone off its surface (a cell that is alone in its box of the tree) and
+compares the field with the dense tensor.
+
 Running the file executes the test. ``run_test()`` returns the result as a list of checks, the
 contract of the combined suite in testMagTenseFunctions.py. The test needs a MagTense built with
 USE_CDFMM=1; without it MagTense falls back to the dense tensor and the first check fails.
@@ -93,6 +98,34 @@ def demag_field(res: list, grid_L: list, demag_approx: str | None = None, cuda: 
     return np.asarray(result[5])[0, :, 0, :]
 
 
+def voxel_ball(n: int = 20, cell: float = 5e-9, radius: float = 8.2) -> tuple[np.ndarray, np.ndarray]:
+    """Centres and sizes of the cubes of an n^3 lattice inside a ball, plus one cube on its own."""
+    i, j, k = np.meshgrid(np.arange(n), np.arange(n), np.arange(n), indexing='ij')
+    idx = np.column_stack([i.ravel(), j.ravel(), k.ravel()])
+    centre = 0.5 * (n - 1)
+    inside = np.sum((idx - centre) ** 2, axis=1) < radius ** 2
+    inside |= np.all(idx == n - 2, axis=1)
+    pts = (idx[inside] + 0.5) * cell
+    return pts, np.full((len(pts), 3), cell)
+
+
+def voxel_field(pts: np.ndarray, abc: np.ndarray, cuda: bool = False, **dipfmm) -> np.ndarray:
+    """The demagnetization field of the initial state on a voxel shape, one row per cube [A/m]."""
+    n = len(pts)
+    side = float(pts.max() + abc.max())
+    problem = MicromagProblem(
+        res=(n, 1, 1), grid_L=[side, side, side], grid_type='unstructuredPrisms', grid_pts=pts,
+        grid_abc=abc, A0=A0, Ms=Ms0, K0=0, alpha=alpha, gamma=0, m0=initial_state(n), cuda=cuda,
+        cvode=False, usereturnhall=True, solver='dynamic', exch_presize=64, **dipfmm,
+    )
+    result = problem.run_simulation(
+        t_end=t_end, nt=nt,
+        fct_h_ext=lambda t: np.zeros((len(t), 3)),
+        nt_h_ext=2,
+    )
+    return np.asarray(result[5])[0, :, 0, :]
+
+
 def rel_l2(a: np.ndarray, b: np.ndarray) -> float:
     a = np.asarray(a, dtype=np.float64)
     b = np.asarray(b, dtype=np.float64)
@@ -142,6 +175,13 @@ def run_test(cuda: bool = False, plotting: bool = False) -> list[dict]:
     for tag, on_gpu in backends:
         fmm = demag_field(res, grid_L, cuda=on_gpu, use_cdfmm=True, cdfmm_order=10, cdfmm_depth=2)
         checks.append(check(f'{name} {tag}: dip-fmm order 10 vs dense tensor', rel_l2(fmm, dense), dense_tol))
+
+    pts, abc = voxel_ball()
+    print(f'\nvoxel ball, {len(pts)} cubes of a 20^3 lattice, against the dense tensor')
+    dense = voxel_field(pts, abc)
+    for tag, on_gpu in backends:
+        fmm = voxel_field(pts, abc, cuda=on_gpu, use_cdfmm=True, cdfmm_order=10, cdfmm_depth=2)
+        checks.append(check(f'voxel ball {tag}: dip-fmm order 10 vs dense tensor', rel_l2(fmm, dense), dense_tol))
     return checks
 
 
