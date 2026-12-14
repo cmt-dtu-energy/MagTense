@@ -277,6 +277,12 @@ def _demag_convolution_cuda_test() -> list[dict]:
         return mod.run_test(cuda=USE_CUDA)
 
 
+def _demag_convolution_voxel_test() -> list[dict]:
+    with example_dir(TESTS_DIR):
+        import demag_convolution_voxel_test as mod
+        return mod.run_test(cuda=USE_CUDA)
+
+
 def _no_exchange_test() -> list[dict]:
     with example_dir(TESTS_DIR):
         import no_exchange_test as mod
@@ -543,6 +549,10 @@ TESTS = {
     'demag_convolution_cuda_test': (
         _demag_convolution_cuda_test, False,
         'FFT demag convolution on the GPU against the CPU convolution and the dense tensor (needs USE_CUDA)',
+    ),
+    'demag_convolution_voxel_test': (
+        _demag_convolution_voxel_test, False,
+        'FFT demag convolution on voxelised prism grids against the dense tensor, field and minimizer',
     ),
     'no_exchange_test': (
         _no_exchange_test, False,

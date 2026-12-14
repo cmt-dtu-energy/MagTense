@@ -66,8 +66,12 @@ class MicromagProblem:
         dem_thres: Initial value of the demag threshold is zero, i.e. it is not used.
         demag_approx: How the demagnetization field is computed. None uses the dense tensor.
                'convolution' uses an FFT convolution with the cell-averaged (Newell) demag tensor,
-               from its asymptotic expansion beyond about 10 cells (no loss of digits on large grids):
-               uniform grid only, no n_macro copies. Reduces memory usage and time.
+               from its asymptotic expansion beyond about 10 cells (no loss of digits on large grids).
+               Takes a uniform grid, or an 'unstructuredPrisms' grid that is a voxelised solid: all
+               cells the same axis-aligned box (grid_abc equal to 1e-9) with centres on one lattice of
+               that cell size (to 1e-6 of a cell); the field is then the convolution over the bounding
+               box with the empty sites left out. No tetrahedra, graded prisms or n_macro copies.
+               Reduces memory usage and time.
                With cuda=True the convolution runs on the GPU (cuFFT, single precision).
         exch_presize: Room reserved for returning the exchange matrix that MagTense built, as
             entries per cell: the matrix is returned in COO form (rows, columns, values) when
