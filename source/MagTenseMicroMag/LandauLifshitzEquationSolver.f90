@@ -2493,6 +2493,112 @@
 
     !>-----------------------------------------
     !> @brief
+    !> Puts the exchange operator of a uniform grid on the GPU without building it on the host.
+    !> The rows are produced one plane of the grid at a time (ExchangeRowsUniformPlane) and the
+    !> GPU code keeps each distinct row once, as it does for the operator in CSR form. The CSR
+    !> operator is about 84 bytes per cell, is copied twice more on the way to the GPU, and its
+    !> 32-bit entry count limits the grid to 674^3 cells; here nothing of that size exists.
+    !> The diagonal for the minimizer's preconditioner comes out of the same pass, and the state
+    !> afterwards is that of an operator uploaded and released (releaseHostExchange), so a GPU
+    !> failure later rebuilds the host operator as before.
+    !> Not taken, with done false and nothing changed, when the exchange field is not to run on
+    !> the GPU, the grid is not uniform, the operator is passed in or wanted back by the caller,
+    !> there is a DMI term, or MAGTENSE_EXCHANGE_DIRECT=0 or MAGTENSE_EXCHANGE_KEEP_HOST=1 is set.
+    !> @param[inout] problem the problem, with Jfact set
+    !> @param[inout] solution the solution
+    !> @param[out] done whether the operator is on the GPU
+    !>-----------------------------------------
+    subroutine initExchangeGpuDirect( problem, solution, done )
+    use ExchangeUniform, only : ExchangeRowsUniformPlane
+    type(MicroMagProblem),intent(inout) :: problem
+    type(MicroMagSolution),intent(inout) :: solution
+    logical,intent(out) :: done
+#if USE_CUDA
+    integer,parameter :: stride = 7
+    integer :: nx, ny, nz, ntot, nplane, k, first, status, envLen, envStat
+    integer,dimension(:),allocatable :: len
+    integer,dimension(:,:),allocatable :: off
+    real(DP),dimension(:,:),allocatable :: val
+    real(DP),dimension(:),allocatable :: scale, diag
+    real(DP) :: entries
+    character(len=8) :: env
+    character(len=100) :: prog_str
+#endif
+
+    done = .false.
+#if USE_CUDA
+    if ( problem%useCuda .ne. useCudaTrue ) return
+    if ( problem%grid%gridType .ne. gridTypeUniform ) return
+    if ( problem%passExch .eq. passExchTrue .or. problem%returnExchMat ) return
+    if ( .not. allocated(problem%A0_map) .or. .not. any( problem%A0 .gt. 0.0_DP ) ) return
+    if ( allocated(problem%dmi_D) ) then
+        if ( any( problem%dmi_D .ne. 0.0_DP ) ) return
+    endif
+    if ( allocated(problem%dmi_D_bulk) ) then
+        if ( any( problem%dmi_D_bulk .ne. 0.0_DP ) ) return
+    endif
+    nx = problem%grid%nx
+    ny = problem%grid%ny
+    nz = problem%grid%nz
+    !A single cell has no exchange, and two cells along a periodic direction are refused: both
+    !are left to the ordinary builder and its messages
+    if ( max( nx, ny, nz ) .le. 1 ) return
+    if ( ( problem%macrogrid%exchPBC(1) .and. nx .eq. 2 ) .or. ( problem%macrogrid%exchPBC(2) .and. ny .eq. 2 ) &
+         .or. ( problem%macrogrid%exchPBC(3) .and. nz .eq. 2 ) ) return
+    call get_environment_variable( 'MAGTENSE_EXCHANGE_DIRECT', env, length=envLen, status=envStat )
+    if ( envStat .eq. 0 .and. envLen .gt. 0 ) then
+        if ( env(1:1) .eq. '0' ) return
+    endif
+    call get_environment_variable( 'MAGTENSE_EXCHANGE_KEEP_HOST', env, length=envLen, status=envStat )
+    if ( envStat .eq. 0 .and. envLen .gt. 0 ) then
+        if ( env(1:1) .eq. '1' ) return
+    endif
+
+    ntot = nx * ny * nz
+    nplane = nx * ny
+    call cudaExchangeDictBegin( ntot, stride, status )
+    if ( status .ne. 0 ) return
+
+    allocate( len(nplane), off(stride,nplane), val(stride,nplane), scale(nplane), diag(nplane) )
+    if ( allocated(gb_exch_diag) ) deallocate( gb_exch_diag )
+    if ( problem%solver .eq. MicroMagSolverMinimizer ) allocate( gb_exch_diag(ntot) )
+    do k = 1, nz
+        first = ( k - 1 ) * nplane
+        scale = 2.0_DP * problem%Jfact(first+1:first+nplane)
+        call ExchangeRowsUniformPlane( problem, problem%grid, k, scale, len, off, val, diag )
+        if ( allocated(gb_exch_diag) ) gb_exch_diag(first+1:first+nplane) = diag
+        call cudaExchangeDictRows( first, nplane, len, off, val, status )
+        if ( status .ne. 0 ) exit
+    enddo
+    deallocate( len, off, val, scale, diag )
+    if ( status .eq. 0 ) call cudaExchangeDictFinish( status, entries )
+    if ( status .ne. 0 ) then
+        !Too many distinct rows, or no room on the GPU: the ordinary way decides what happens
+        if ( allocated(gb_exch_diag) ) deallocate( gb_exch_diag )
+        return
+    endif
+
+    problem%useDMI = .false.
+    gb_exch_gpu = .true.
+    gb_dmi_gpu = .false.
+    gb_exch_host_released = .true.
+    done = .true.
+    select case ( count( [ nx, ny, nz ] .gt. 1 ) )
+    case ( 3 )
+        call displayGUIMessage( 'Exchange in x,y,z' )
+    case default
+        call displayGUIMessage( 'Exchange along the directions with more than one cell' )
+    end select
+    write(prog_str,'(A,ES10.3,A,F6.2,A)') 'Exchange field on the GPU (', entries, ' non-zeros, ', &
+        entries / real(ntot,DP), ' per row)'
+    call displayGUIMessage( trim(prog_str) )
+    write(prog_str,'(A,I0,A)') 'Exchange operator built as ', cudaExchangePatterns(), ' distinct rows, without the matrix'
+    call displayGUIMessage( trim(prog_str) )
+#endif
+    end subroutine initExchangeGpuDirect
+
+    !>-----------------------------------------
+    !> @brief
     !> Builds the host exchange operator again after releaseHostExchange let go of it: when the
     !> GPU has failed and the field continues on the CPU, or when its diagonal is needed.
     !>-----------------------------------------
@@ -3183,6 +3289,7 @@ end subroutine updateDemagfieldDipFmm
     type(MicroMagSolution),intent(inout) :: solution        !> Solution data structure
 
     integer, save :: itimer = 0
+    logical :: exchDirect
 #if USE_CDFMM
     integer :: cdfmm_ierr
     character(len=512) :: cdfmm_message
@@ -3230,10 +3337,15 @@ end subroutine updateDemagfieldDipFmm
     call ComputeAnisotropyTerm3D( problem )
     
     !Exhange term matrix
-    call ComputeExchangeTerm3D( problem%grid, problem%A_exch, problem, solution )
-    call initExchangeGpu( problem )
-    call releaseHostExchange( problem, solution )
-    call dropReturnedExchange( problem, solution )
+    !On a uniform grid with the exchange field on the GPU the operator is handed over row by
+    !row and never exists on the host; otherwise it is built, uploaded and released again
+    call initExchangeGpuDirect( problem, solution, exchDirect )
+    if ( .not. exchDirect ) then
+        call ComputeExchangeTerm3D( problem%grid, problem%A_exch, problem, solution )
+        call initExchangeGpu( problem )
+        call releaseHostExchange( problem, solution )
+        call dropReturnedExchange( problem, solution )
+    endif
 
     !Spin-transfer torque: ( u . grad ) per cell (see addSTTField)
     call ComputeSTTOperator( problem )

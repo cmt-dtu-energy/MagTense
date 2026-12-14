@@ -73,6 +73,26 @@ implicit none
             real(c_double),dimension(*),intent(in) :: vals
         end function cu_exchange_init
 
+        function cu_exchange_dict_begin( n, stride ) bind(C, name="cu_exchange_dict_begin")
+            use, intrinsic :: iso_c_binding, only: c_int
+            integer(c_int) :: cu_exchange_dict_begin
+            integer(c_int),intent(in) :: n, stride
+        end function cu_exchange_dict_begin
+
+        function cu_exchange_dict_rows( first, count, len, off, val ) bind(C, name="cu_exchange_dict_rows")
+            use, intrinsic :: iso_c_binding, only: c_int, c_double
+            integer(c_int) :: cu_exchange_dict_rows
+            integer(c_int),intent(in) :: first, count
+            integer(c_int),dimension(*),intent(in) :: len, off
+            real(c_double),dimension(*),intent(in) :: val
+        end function cu_exchange_dict_rows
+
+        function cu_exchange_dict_finish( entries ) bind(C, name="cu_exchange_dict_finish")
+            use, intrinsic :: iso_c_binding, only: c_int, c_double
+            integer(c_int) :: cu_exchange_dict_finish
+            real(c_double),intent(out) :: entries
+        end function cu_exchange_dict_finish
+
         function cu_exchange_patterns() bind(C, name="cu_exchange_patterns")
             use, intrinsic :: iso_c_binding, only: c_int
             integer(c_int) :: cu_exchange_patterns
@@ -337,6 +357,36 @@ implicit none
     endif
     deallocate( rowptr, cols, vals )
     end subroutine cudaExchangeInit
+
+    !> Direct construction of the exchange operator on the GPU from its rows, without the
+    !> operator in CSR form (see MagTenseCudaExchange.cu). cudaExchangeDictBegin starts it for n
+    !> cells with at most stride entries per row; status 0: started, otherwise the operator has to
+    !> be built the ordinary way.
+    subroutine cudaExchangeDictBegin( n, stride, status )
+    integer,intent(in) :: n, stride
+    integer,intent(out) :: status
+    status = cu_exchange_dict_begin( n, stride )
+    end subroutine cudaExchangeDictBegin
+
+    !> Rows first .. first+count-1 (zero-based): len(r) entries of row r, with column offsets
+    !> off(:,r) from the row's own cell and values val(:,r) (row scaling applied), in the order they
+    !> are summed. status 0: taken, -1: too many distinct rows, the construction is abandoned.
+    subroutine cudaExchangeDictRows( first, count, len, off, val, status )
+    integer,intent(in) :: first, count
+    integer,dimension(:),intent(in) :: len
+    integer,dimension(:,:),intent(in) :: off
+    real(DP),dimension(:,:),intent(in) :: val
+    integer,intent(out) :: status
+    status = cu_exchange_dict_rows( first, count, len, off, val )
+    end subroutine cudaExchangeDictRows
+
+    !> Ends the direct construction; status 0: the operator is on the GPU, -1: failed (nothing is
+    !> kept). entries is the number of entries of the operator.
+    subroutine cudaExchangeDictFinish( status, entries )
+    integer,intent(out) :: status
+    real(DP),intent(out) :: entries
+    status = cu_exchange_dict_finish( entries )
+    end subroutine cudaExchangeDictFinish
 
     !> H = scale * A_exch * M on the GPU for the three components, plus the DMI field when its
     !> operator has been uploaded; status 0 on success

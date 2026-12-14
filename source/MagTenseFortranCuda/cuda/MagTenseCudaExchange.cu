@@ -30,6 +30,11 @@
 // instead of all of m and of the field (48 bytes per cell), and every row is summed exactly as in
 // one pass. The DMI operator couples all cells, so uploading it switches back to full vectors.
 //
+// Direct construction. On a uniform grid the caller can hand over the rows themselves, a block
+// of cells at a time, as column offsets and values (cu_exchange_dict_begin, _rows, _finish).
+// The dictionary is then built without the operator ever existing in CSR form, which is about
+// 84 bytes per cell on the host and whose 32-bit entry count limits the grid to 674^3 cells.
+//
 // Set MAGTENSE_EXCHANGE_GPU=0 to keep the exchange field on the CPU in a CUDA run,
 // MAGTENSE_EXCHANGE_GPU_CSR=1 to keep the CSR form on the GPU, and MAGTENSE_EXCHANGE_GPU_WINDOW to
 // the number of rows per window (default 4194304; 0 keeps the full vectors on the GPU).
@@ -93,6 +98,20 @@ struct ExchangeGpu {
 };
 
 ExchangeGpu g_exch;
+
+// Host state of a direct construction of the row dictionary (cu_exchange_dict_*)
+struct DictionaryBuild {
+    bool active = false;
+    int n = 0;
+    int stride = 0;
+    long long entries = 0;
+    std::vector<unsigned short> token;
+    std::vector<int> plen, poff;
+    std::vector<double> pval;
+    std::unordered_map<uint64_t, std::vector<int>> byHash;
+};
+
+DictionaryBuild g_build;
 
 double now()
 {
@@ -317,27 +336,14 @@ void cu_exchange_destroy()
     g_exch = ExchangeGpu();
 }
 
-// Uploads the exchange operator in zero-based three-array CSR form, with the row scaling already
-// applied to the values. Returns 0 on success, 1 when disabled by MAGTENSE_EXCHANGE_GPU=0 and
-// -1 on a CUDA error, in which case nothing stays allocated and the caller uses the CPU.
-int cu_exchange_init( const int* n, const int* nnz, const int* rowptr, const int* cols, const double* vals )
+// Moves an operator to the device: the row dictionary (token, plen, poff, pval, stride) when
+// `dictionary` is set, the CSR arrays otherwise. g_exch.n must be set. Returns 0 on success and
+// -1 on a CUDA error, in which case nothing stays allocated.
+static int uploadOperator( bool dictionary, const std::vector<unsigned short>& token, const std::vector<int>& plen,
+                    const std::vector<int>& poff, const std::vector<double>& pval, int stride,
+                    const int* rowptr, const int* cols, const double* vals )
 {
-    const char* env = getenv( "MAGTENSE_EXCHANGE_GPU" );
-    if ( env && strcmp( env, "0" ) == 0 ) return 1;
-
-    cu_exchange_destroy();
-    g_exch.n = *n;
-    g_exch.nnz = *nnz;
     const size_t n3 = 3 * (size_t)g_exch.n;
-
-    // The row dictionary when the operator has few distinct rows, the CSR arrays otherwise
-    std::vector<unsigned short> token;
-    std::vector<int> plen, poff;
-    std::vector<double> pval;
-    int stride = 0;
-    const char* csr = getenv( "MAGTENSE_EXCHANGE_GPU_CSR" );
-    const bool dictionary = !( csr && strcmp( csr, "1" ) == 0 )
-        && buildRowDictionary( g_exch.n, rowptr, cols, vals, token, plen, poff, pval, stride );
 
     // Windows when the dictionary is used and the grid is larger than one window with its halo
     size_t mValues = n3, hValues = n3;
@@ -390,12 +396,125 @@ int cu_exchange_init( const int* n, const int* nnz, const int* rowptr, const int
         cu_exchange_destroy();
         return -1;
     }
-    env = getenv( "MAGTENSE_EXCHANGE_PIN" );
+    const char* env = getenv( "MAGTENSE_EXCHANGE_PIN" );
     g_exch.pin = !( env && strcmp( env, "0" ) == 0 );
     env = getenv( "MAGTENSE_EXCHANGE_TIMING" );
     g_exch.timing = ( env && strcmp( env, "1" ) == 0 );
     g_exch.ready = true;
     return 0;
+}
+
+// Uploads the exchange operator in zero-based three-array CSR form, with the row scaling already
+// applied to the values. Returns 0 on success, 1 when disabled by MAGTENSE_EXCHANGE_GPU=0 and
+// -1 on a CUDA error, in which case nothing stays allocated and the caller uses the CPU.
+int cu_exchange_init( const int* n, const int* nnz, const int* rowptr, const int* cols, const double* vals )
+{
+    const char* env = getenv( "MAGTENSE_EXCHANGE_GPU" );
+    if ( env && strcmp( env, "0" ) == 0 ) return 1;
+
+    cu_exchange_destroy();
+    g_exch.n = *n;
+    g_exch.nnz = *nnz;
+
+    // The row dictionary when the operator has few distinct rows, the CSR arrays otherwise
+    std::vector<unsigned short> token;
+    std::vector<int> plen, poff;
+    std::vector<double> pval;
+    int stride = 0;
+    const char* csr = getenv( "MAGTENSE_EXCHANGE_GPU_CSR" );
+    const bool dictionary = !( csr && strcmp( csr, "1" ) == 0 )
+        && buildRowDictionary( g_exch.n, rowptr, cols, vals, token, plen, poff, pval, stride );
+    return uploadOperator( dictionary, token, plen, poff, pval, stride, rowptr, cols, vals );
+}
+
+// Direct construction of the row dictionary, for an operator whose rows the caller can produce
+// a block at a time. cu_exchange_dict_begin( n cells, stride = the most entries of a row )
+// starts it and returns 0, or 1 when the dictionary is not to be used (MAGTENSE_EXCHANGE_GPU=0
+// or MAGTENSE_EXCHANGE_GPU_CSR=1): the caller then builds the operator the ordinary way.
+int cu_exchange_dict_begin( const int* n, const int* stride )
+{
+    const char* env = getenv( "MAGTENSE_EXCHANGE_GPU" );
+    if ( env && strcmp( env, "0" ) == 0 ) return 1;
+    env = getenv( "MAGTENSE_EXCHANGE_GPU_CSR" );
+    if ( env && strcmp( env, "1" ) == 0 ) return 1;
+    if ( *n < 1 || *stride < 1 || *stride > 64 ) return 1;
+
+    cu_exchange_destroy();
+    g_build = DictionaryBuild();
+    g_build.n = *n;
+    g_build.stride = *stride;
+    g_build.token.resize( *n );
+    g_build.active = true;
+    return 0;
+}
+
+// Rows first .. first+count-1 (zero-based): len entries each, with their column offsets from
+// the row's own cell and their values (row scaling applied) in blocks of stride per row, in the
+// order the kernel is to sum them. Returns 0, or -1 when the operator has too many distinct
+// rows for the dictionary; the build is then abandoned.
+int cu_exchange_dict_rows( const int* first, const int* count, const int* len, const int* off, const double* val )
+{
+    if ( !g_build.active || *first < 0 || *count < 0 || (long long)*first + *count > g_build.n ) return -1;
+    const int stride = g_build.stride;
+    for ( int r = 0; r < *count; ++r ) {
+        const int n = len[r];
+        if ( n < 0 || n > stride ) {
+            g_build = DictionaryBuild();
+            return -1;
+        }
+        const int* o = off + (size_t)r * stride;
+        const double* v = val + (size_t)r * stride;
+        uint64_t h = 1469598103934665603ULL ^ (uint64_t)n;
+        for ( int k = 0; k < n; ++k ) {
+            uint64_t bits;
+            memcpy( &bits, &v[k], sizeof(bits) );
+            h = ( h ^ (uint64_t)(uint32_t)o[k] ) * 1099511628211ULL;
+            h = ( h ^ bits ) * 1099511628211ULL;
+        }
+        std::vector<int>& candidates = g_build.byHash[h];
+        int found = -1;
+        for ( int p : candidates ) {
+            if ( g_build.plen[p] != n ) continue;
+            if ( memcmp( &g_build.poff[(size_t)p * stride], o, n * sizeof(int) ) == 0
+                 && memcmp( &g_build.pval[(size_t)p * stride], v, n * sizeof(double) ) == 0 ) {
+                found = p;
+                break;
+            }
+        }
+        if ( found < 0 ) {
+            found = (int)g_build.plen.size();
+            if ( found >= 65536 ) {
+                g_build = DictionaryBuild();
+                return -1;
+            }
+            g_build.plen.push_back( n );
+            g_build.poff.resize( g_build.poff.size() + stride, 0 );
+            g_build.pval.resize( g_build.pval.size() + stride, 0.0 );
+            memcpy( &g_build.poff[(size_t)found * stride], o, n * sizeof(int) );
+            memcpy( &g_build.pval[(size_t)found * stride], v, n * sizeof(double) );
+            candidates.push_back( found );
+        }
+        g_build.token[(size_t)*first + r] = (unsigned short)found;
+        g_build.entries += n;
+    }
+    return 0;
+}
+
+// Ends the direct construction and moves the dictionary to the device. entries receives the
+// number of entries of the operator. Returns 0 on success and -1 when the dictionary does not
+// pay off or on a CUDA error; nothing stays allocated then.
+int cu_exchange_dict_finish( double* entries )
+{
+    *entries = (double)g_build.entries;
+    if ( !g_build.active ) return -1;
+    DictionaryBuild build;
+    std::swap( build, g_build );
+    // The dictionary has to be much smaller than the rows it replaces
+    if ( build.plen.size() * 16 > (size_t)build.n ) return -1;
+    g_exch.n = build.n;
+    g_exch.nnz = 0;
+    return uploadOperator( true, build.token, build.plen, build.poff, build.pval, build.stride,
+                           nullptr, nullptr, nullptr );
 }
 
 // The number of distinct rows the exchange operator is stored as on the GPU, 0 for the CSR form

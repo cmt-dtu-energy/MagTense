@@ -12,7 +12,7 @@ module ExchangeUniform
     implicit none
     private
 
-    public :: ComputeExchangeTerm3D_Uniform, ComputeZeroExchangeOperator
+    public :: ComputeExchangeTerm3D_Uniform, ComputeZeroExchangeOperator, ExchangeRowsUniformPlane
 
     contains
 
@@ -613,6 +613,121 @@ module ExchangeUniform
     call trace%end( "ComputeExchangeTerm3D_Uniform", itimer=itimer, verbose=1 )
     end subroutine ComputeExchangeTerm3D_Uniform
 
+
+    !>-----------------------------------------
+    !> @brief
+    !> The rows of the exchange operator of ComputeExchangeTerm3D_Uniform for the cells of one
+    !> plane k of the grid, without the operator itself: for cell c = i + nx*(j-1) of the plane,
+    !> len(c) entries with column offsets off(:,c) from the cell's own index, in ascending order
+    !> as in the CSR rows, and values val(:,c) = scale * A_ij. diag(c) is the diagonal entry A_ii,
+    !> without the scaling. The values are formed exactly as there: an entry along an axis is the
+    !> coefficient of exchCoeff divided by the squared cell size, the diagonal the negated sum of
+    !> the entries of the cell, summed axis by axis.
+    !> A direction with one cell has no entries. With periodic boundaries the caller has to
+    !> refuse two cells along the direction, as ComputeExchangeTerm3D_Uniform does.
+    !> @param[in] problem the problem, for A0_map, the phases and the periodic directions
+    !> @param[in] grid the uniform grid
+    !> @param[in] k the plane, 1..nz
+    !> @param[in] scale the row scaling of the cells of the plane, size nx*ny
+    !>-----------------------------------------
+    subroutine ExchangeRowsUniformPlane( problem, grid, k, scale, len, off, val, diag )
+    type(MicroMagProblem),intent(in) :: problem
+    type(MicroMagGrid),intent(in) :: grid
+    integer,intent(in) :: k
+    real(DP),dimension(:),intent(in) :: scale
+    integer,dimension(:),intent(out) :: len
+    integer,dimension(:,:),intent(out) :: off
+    real(DP),dimension(:,:),intent(out) :: val
+    real(DP),dimension(:),intent(out) :: diag
+
+    integer :: nx, ny, nz, i, j, c, n, a, b, o
+    integer :: pos(3), cnt(3), step(3), nb(3), offs(7)
+    real(DP) :: d2(3), cm, cp, dsum, daxis, vals(7), v
+    logical :: pbc(3), hasM, hasP, first
+
+    nx = grid%nx
+    ny = grid%ny
+    nz = grid%nz
+    cnt = [ nx, ny, nz ]
+    step = [ 1, nx, nx*ny ]
+    d2 = [ grid%dx**2, grid%dy**2, grid%dz**2 ]
+    pbc = [ problem%macrogrid%exchPBC(1), problem%macrogrid%exchPBC(2), problem%macrogrid%exchPBC(3) ]
+
+    !$omp parallel do default(shared) private(i, j, c, n, a, b, o, pos, nb, offs, cm, cp, dsum, daxis, vals, v, hasM, hasP, first)
+    do j = 1, ny
+        do i = 1, nx
+            c = i + nx * ( j - 1 )
+            pos = [ i, j, k ]
+            n = 0
+            dsum = 0.0_DP
+            first = .true.
+            do a = 1, 3
+                if ( cnt(a) .le. 1 ) cycle
+                hasM = pos(a) .gt. 1 .or. pbc(a)
+                hasP = pos(a) .lt. cnt(a) .or. pbc(a)
+                cm = 0.0_DP
+                cp = 0.0_DP
+                if ( hasM ) then
+                    nb = pos
+                    nb(a) = merge( pos(a) - 1, cnt(a), pos(a) .gt. 1 )
+                    cm = exchCoeff( problem, pos(1),pos(2),pos(3), nb(1),nb(2),nb(3) )
+                    n = n + 1
+                    offs(n) = ( nb(a) - pos(a) ) * step(a)
+                    vals(n) = cm * 1.0 / d2(a)
+                endif
+                if ( hasP ) then
+                    nb = pos
+                    nb(a) = merge( pos(a) + 1, 1, pos(a) .lt. cnt(a) )
+                    cp = exchCoeff( problem, pos(1),pos(2),pos(3), nb(1),nb(2),nb(3) )
+                    n = n + 1
+                    offs(n) = ( nb(a) - pos(a) ) * step(a)
+                    vals(n) = cp * 1.0 / d2(a)
+                endif
+                !The diagonal of this axis, formed as in the builder of the operator
+                if ( hasM .and. hasP ) then
+                    daxis = -( cm + cp ) * 1.0 / d2(a)
+                elseif ( hasM ) then
+                    daxis = -cm * 1.0 / d2(a)
+                else
+                    daxis = -cp * 1.0 / d2(a)
+                endif
+                if ( first ) then
+                    dsum = daxis
+                    first = .false.
+                else
+                    dsum = dsum + daxis
+                endif
+            enddo
+            n = n + 1
+            offs(n) = 0
+            vals(n) = dsum
+            diag(c) = dsum
+            !Ascending column offsets (insertion sort of at most seven entries)
+            do a = 2, n
+                o = offs(a)
+                v = vals(a)
+                b = a - 1
+                do while ( b .ge. 1 )
+                    if ( offs(b) .le. o ) exit
+                    offs(b+1) = offs(b)
+                    vals(b+1) = vals(b)
+                    b = b - 1
+                enddo
+                offs(b+1) = o
+                vals(b+1) = v
+            enddo
+            len(c) = n
+            off(1:n,c) = offs(1:n)
+            val(1:n,c) = scale(c) * vals(1:n)
+            if ( n .lt. size(off,1) ) then
+                off(n+1:,c) = 0
+                val(n+1:,c) = 0.0_DP
+            endif
+        enddo
+    enddo
+    !$omp end parallel do
+
+    end subroutine ExchangeRowsUniformPlane
 
     !>-----------------------------------------
     !> @brief
