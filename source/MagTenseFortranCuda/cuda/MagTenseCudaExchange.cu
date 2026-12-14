@@ -33,8 +33,21 @@
 // Set MAGTENSE_EXCHANGE_GPU=0 to keep the exchange field on the CPU in a CUDA run,
 // MAGTENSE_EXCHANGE_GPU_CSR=1 to keep the CSR form on the GPU, and MAGTENSE_EXCHANGE_GPU_WINDOW to
 // the number of rows per window (default 4194304; 0 keeps the full vectors on the GPU).
+// Host arrays. The magnetization and the field are the solver's own double precision arrays, 24
+// bytes per cell in each direction, and copying them took far longer than the product (38 ms
+// against 0.3 ms for 2.7 million cells next to a dip-fmm demag field). The six arrays are
+// therefore page-locked where they are (cudaHostRegister) the first time they are seen, which
+// lets the copies run as direct transfers; no host memory is added. They are released in
+// cu_exchange_destroy, which the solver calls before the arrays go away. Arrays that cannot be
+// locked, or that keep changing address, are copied as before. MAGTENSE_EXCHANGE_PIN=0 turns the
+// locking off.
+//
+// Set MAGTENSE_EXCHANGE_TIMING=1 to have the time per evaluation printed at the end of a run,
+// split into the copy to the GPU, the product and the copy back (full vectors only; this adds
+// two synchronizations per evaluation).
 
 #include <cuda_runtime.h>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -70,9 +83,54 @@ struct ExchangeGpu {
     bool dmi = false;
     cudaStream_t stream = nullptr;
     bool ready = false;
+    bool timing = false;    // MAGTENSE_EXCHANGE_TIMING=1
+    bool pin = true;        // MAGTENSE_EXCHANGE_PIN=0 turns it off
+    const void* pinned[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr}; // page-locked host arrays
+    const void* seen[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};   // host arrays of the last call
+    int moved = 0;          // calls whose host arrays differed from those of the call before
+    long long calls = 0;    // evaluations timed
+    double tUp = 0.0, tMul = 0.0, tDown = 0.0; // seconds in the copy to the GPU, the product and the copy back
 };
 
 ExchangeGpu g_exch;
+
+double now()
+{
+    return std::chrono::duration<double>( std::chrono::steady_clock::now().time_since_epoch() ).count();
+}
+
+void unpinHostArrays()
+{
+    for ( int k = 0; k < 6; ++k ) {
+        if ( g_exch.pinned[k] ) cudaHostUnregister( const_cast<void*>( g_exch.pinned[k] ) );
+        g_exch.pinned[k] = nullptr;
+    }
+    cudaGetLastError();
+}
+
+// Page-locks the six host arrays of n doubles where they are. A failure only means that the
+// copies stay ordinary ones.
+void pinHostArrays( const void* const* arrays, size_t bytes )
+{
+    if ( !g_exch.pin ) return;
+    bool same = true;
+    for ( int k = 0; k < 6; ++k ) same = same && ( arrays[k] == g_exch.seen[k] );
+    if ( same ) return;
+    // New arrays: lock them, unless the caller passes different ones time after time
+    unpinHostArrays();
+    for ( int k = 0; k < 6; ++k ) g_exch.seen[k] = arrays[k];
+    if ( ++g_exch.moved > 8 ) {
+        g_exch.pin = false;
+        return;
+    }
+    for ( int k = 0; k < 6; ++k ) {
+        if ( cudaHostRegister( const_cast<void*>( arrays[k] ), bytes, cudaHostRegisterDefault ) == cudaSuccess ) {
+            g_exch.pinned[k] = arrays[k];
+        } else {
+            cudaGetLastError();
+        }
+    }
+}
 
 bool check( cudaError_t err, const char* what )
 {
@@ -237,6 +295,12 @@ extern "C" {
 void cu_exchange_destroy()
 {
     if ( g_exch.stream ) cudaStreamSynchronize( g_exch.stream );
+    unpinHostArrays();
+    if ( g_exch.timing && g_exch.calls > 0 ) {
+        const double ms = 1000.0 / (double)g_exch.calls;
+        fprintf( stderr, "MagTense CUDA exchange: %lld evaluations, per evaluation %.2f ms to the GPU, %.2f ms product, %.2f ms back\n",
+                 g_exch.calls, g_exch.tUp * ms, g_exch.tMul * ms, g_exch.tDown * ms );
+    }
     cudaFree( g_exch.rowptr );
     cudaFree( g_exch.cols );
     cudaFree( g_exch.vals );
@@ -326,6 +390,10 @@ int cu_exchange_init( const int* n, const int* nnz, const int* rowptr, const int
         cu_exchange_destroy();
         return -1;
     }
+    env = getenv( "MAGTENSE_EXCHANGE_PIN" );
+    g_exch.pin = !( env && strcmp( env, "0" ) == 0 );
+    env = getenv( "MAGTENSE_EXCHANGE_TIMING" );
+    g_exch.timing = ( env && strcmp( env, "1" ) == 0 );
     g_exch.ready = true;
     return 0;
 }
@@ -395,6 +463,8 @@ int cu_exchange_apply( const double* Mx, const double* My, const double* Mz, dou
     const size_t bytes = (size_t)n * sizeof(double);
     cudaStream_t s = g_exch.stream;
     const int block = 256;
+    const void* arrays[6] = { Mx, My, Mz, Hx, Hy, Hz };
+    pinHostArrays( arrays, bytes );
     if ( g_exch.window > 0 ) {
         const long long W = g_exch.window;
         const size_t mlen = (size_t)g_exch.wcols, hlen = (size_t)g_exch.window;
@@ -417,9 +487,16 @@ int cu_exchange_apply( const double* Mx, const double* My, const double* Mz, dou
         }
         return check( cudaStreamSynchronize( s ), "exchange product" ) ? 0 : -1;
     }
+    const bool timing = g_exch.timing;
+    double t0 = 0.0, t1 = 0.0, t2 = 0.0;
+    if ( timing ) t0 = now();
     cudaMemcpyAsync( g_exch.M,                 Mx, bytes, cudaMemcpyHostToDevice, s );
     cudaMemcpyAsync( g_exch.M + n,             My, bytes, cudaMemcpyHostToDevice, s );
     cudaMemcpyAsync( g_exch.M + 2 * (size_t)n, Mz, bytes, cudaMemcpyHostToDevice, s );
+    if ( timing ) {
+        cudaStreamSynchronize( s );
+        t1 = now();
+    }
     if ( g_exch.patterns > 0 ) {
         exchangeDict3<<< (n + block - 1) / block, block, 0, s >>>( n, g_exch.stride, g_exch.token, g_exch.plen, g_exch.poff,
                                                                    g_exch.pval, g_exch.M, g_exch.H );
@@ -434,10 +511,21 @@ int cu_exchange_apply( const double* Mx, const double* My, const double* Mz, dou
                                                                    g_exch.M, g_exch.H );
         if ( !check( cudaGetLastError(), "DMI kernel launch" ) ) return -1;
     }
+    if ( timing ) {
+        cudaStreamSynchronize( s );
+        t2 = now();
+    }
     cudaMemcpyAsync( Hx, g_exch.H,         bytes, cudaMemcpyDeviceToHost, s );
     cudaMemcpyAsync( Hy, g_exch.H + n,     bytes, cudaMemcpyDeviceToHost, s );
     cudaMemcpyAsync( Hz, g_exch.H + 2 * (size_t)n, bytes, cudaMemcpyDeviceToHost, s );
-    return check( cudaStreamSynchronize( s ), "exchange product" ) ? 0 : -1;
+    const bool done = check( cudaStreamSynchronize( s ), "exchange product" );
+    if ( timing ) {
+        g_exch.calls++;
+        g_exch.tUp += t1 - t0;
+        g_exch.tMul += t2 - t1;
+        g_exch.tDown += now() - t2;
+    }
+    return done ? 0 : -1;
 }
 
 }
