@@ -867,6 +867,15 @@
         sx = 4
         cdfmmPtr = mxGetField( prhs, i, problemFields(108) )
         if ( cdfmmPtr .ne. 0 ) call mxCopyPtrToReal8(mxGetPr(cdfmmPtr), problem%cdfmm_root, sx )
+        !The exchange operator in GridInfo.ExchMat_*: 112 bytes per cell on a uniform grid, and
+        !asking for it keeps the operator from being built directly on the GPU. A problem struct
+        !without the field (an older DefaultMicroMagProblem) gets the operator back as before.
+        sx = 1
+        cdfmmPtr = mxGetField( prhs, i, problemFields(130) )
+        if ( cdfmmPtr .ne. 0 ) then
+            call mxCopyPtrToInteger4(mxGetPr(cdfmmPtr), use_cdfmm_flag, sx )
+            problem%returnExchMat = ( use_cdfmm_flag .ne. 0 )
+        endif
 #if !USE_CDFMM
         if ( problem%use_cdfmm ) then
             call displayGUIMessage( 'use_fmm is set, but the MEX files were built without USE_FMM' )
@@ -888,7 +897,7 @@
     !>-----------------------------------------
     subroutine getProblemFieldnames( fieldnames, nfields)
         integer,intent(out) :: nfields        
-        integer,parameter :: nf=129
+        integer,parameter :: nf=130
         character(len=12),dimension(:),intent(out),allocatable :: fieldnames
             
         nfields = nf
@@ -1041,6 +1050,9 @@
         fieldnames(106) = 'fmm_cap'
         fieldnames(107) = 'fmm_maxdep'
         fieldnames(108) = 'fmm_root'
+
+        !Whether the exchange operator is returned to MATLAB (GridInfo.ExchMat_*), optional
+        fieldnames(130) = 'ret_exch'
 
     end subroutine getProblemFieldnames
     

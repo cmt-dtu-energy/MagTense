@@ -162,6 +162,7 @@ function A = exchange_matrix(pts, abc, p)
 % The exchange matrix MagTense assembles for the prisms, as a sparse array.
 ntot = size(pts, 1);
 problem = DefaultMicroMagProblem(ntot, 1, 1);
+problem = problem.setReturnExchangeMatrix(true);   % the test reads GridInfo.ExchMat_*
 problem = problem.setMicroMagGridType('unstructuredPrisms');
 problem.grid_pts = pts;
 problem.grid_abc = abc;

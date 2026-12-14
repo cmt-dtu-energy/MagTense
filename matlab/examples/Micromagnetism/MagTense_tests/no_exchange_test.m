@@ -137,14 +137,17 @@ function result = run_case(grid, A0, p)
 switch grid
     case 'uniform'
         problem = DefaultMicroMagProblem(p.n_side, p.n_side, p.n_side);
+        problem = problem.setReturnExchangeMatrix(true);   % the test reads GridInfo.ExchMat_*
     case 'macrospin'
         problem = DefaultMicroMagProblem(1, 1, 1);
+        problem = problem.setReturnExchangeMatrix(true);   % the test reads GridInfo.ExchMat_*
     case 'unstructuredPrisms'
         a = p.L / p.n_side;
         centres = ((0:p.n_side-1) + 0.5) * a - p.L/2;
         [X, Y, Z] = ndgrid(centres, centres, centres);
         pts = [X(:), Y(:), Z(:)];
         problem = DefaultMicroMagProblem(size(pts,1), 1, 1);
+        problem = problem.setReturnExchangeMatrix(true);   % the test reads GridInfo.ExchMat_*
         problem = problem.setMicroMagGridType('unstructuredPrisms');
         problem.grid_pts = pts;
         problem.grid_abc = a * ones(size(pts,1), 3);
@@ -152,6 +155,7 @@ switch grid
         % Three cubes along each side, each split into six tetrahedra: 162 tetrahedra
         [nodes, elements] = kuhn_tetra_mesh(3, p.L/3);
         problem = DefaultMicroMagProblem(size(elements,2), 1, 1);
+        problem = problem.setReturnExchangeMatrix(true);   % the test reads GridInfo.ExchMat_*
         problem = problem.setMicroMagGridTetrahedron(nodes, elements);
 end
 ntot = problem.ntot;

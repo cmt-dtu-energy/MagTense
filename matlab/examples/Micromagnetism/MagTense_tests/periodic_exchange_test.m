@@ -705,6 +705,7 @@ function A = exchange_matrix_mesh(pts, abc, grid_L, pbc, use_CUDA)
 
 ntot = size(pts,1);
 problem = DefaultMicroMagProblem(ntot, 1, 1);
+problem = problem.setReturnExchangeMatrix(true);   % the test reads GridInfo.ExchMat_*
 problem = problem.setMicroMagGridType('unstructuredPrisms');
 problem.grid_pts = pts;
 problem.grid_abc = abc;
@@ -904,6 +905,7 @@ function [deviation, spread, M_end] = split_deviations(pts, abc, grid_L, pbc, us
 
 ntot = size(pts,1);
 problem = DefaultMicroMagProblem(ntot, 1, 1);
+problem = problem.setReturnExchangeMatrix(true);   % the test reads GridInfo.ExchMat_*
 problem = problem.setMicroMagGridType('unstructuredPrisms');
 problem.grid_pts = pts;
 problem.grid_abc = abc;
@@ -1164,6 +1166,7 @@ function A = exchange_matrix_tetra(nodes, elements, pts, grid_L, pbc, use_CUDA)
 
 ntot = size(pts,1);
 problem = DefaultMicroMagProblem(ntot, 1, 1);
+problem = problem.setReturnExchangeMatrix(true);   % the test reads GridInfo.ExchMat_*
 problem = problem.setMicroMagGridType('tetrahedron');
 problem.grid_pts = pts;
 problem.grid_nod = nodes;
@@ -1234,6 +1237,7 @@ function [deviation, spread, M_end] = tetra_split_deviations(nodes, elements, pt
 
 ntot = size(pts,1);
 problem = DefaultMicroMagProblem(ntot, 1, 1);
+problem = problem.setReturnExchangeMatrix(true);   % the test reads GridInfo.ExchMat_*
 problem = problem.setMicroMagGridType('tetrahedron');
 problem.grid_pts = pts;
 problem.grid_nod = nodes;
