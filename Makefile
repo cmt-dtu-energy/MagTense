@@ -491,9 +491,13 @@ ifeq ($(OS),Windows_NT)
 	cmake --install "${CDFMM_BUILD_DIR}"
 else
 	@echo "dip-fmm OpenMP: CDFMM_OPENMP=${CDFMM_OPENMP}$(if $(filter 1,${CDFMM_OPENMP}), (linked to ${CDFMM_IOMP5}), (no libiomp5 at ${CDFMM_IOMP5}: single-threaded dip-fmm))"
+	# CMAKE_INSTALL_LIBDIR=lib: on Red Hat-type systems (RHEL/Rocky/Alma, e.g. the
+	# Niflheim cluster) GNUInstallDirs would install into lib64, but the link line,
+	# the rpath and check-cdfmm all look in ${CDFMM_ROOT}/lib.
 	cd "${CDFMM_DIR}" && CPATH= CPLUS_INCLUDE_PATH= cmake --preset release \
 		-B "${CDFMM_BUILD_DIR}" \
 		-DCMAKE_INSTALL_PREFIX="${CDFMM_ROOT}" \
+		-DCMAKE_INSTALL_LIBDIR=lib \
 		-DCMAKE_C_COMPILER="${CDFMM_C_COMPILER}" \
 		-DCMAKE_CXX_COMPILER="${CDFMM_CXX_COMPILER}" \
 		-DCMAKE_CUDA_COMPILER="${CDFMM_CUDA_COMPILER}" \
