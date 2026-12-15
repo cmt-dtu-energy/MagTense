@@ -722,6 +722,7 @@ function A = solve_for_exchange(problem, ntot, pbc, use_CUDA)
 % back as the second output of the solver, in COO form, exported straight from MKL at exactly
 % nnz entries.
 
+problem = problem.setReturnExchangeMatrix(true);   % the test reads GridInfo.ExchMat_*
 problem = problem.setUseCuda(use_CUDA);
 problem = problem.setUseCVODE(false);
 problem = problem.setUseDemag(false);
