@@ -585,8 +585,10 @@ module FortranToPythonIO
 		integer(4),intent(in) :: ProblemMode, solver, useCuda, dem_appr, useAvgN
 		integer(4),intent(in) :: N_ret, N_load, setTimeDis, useCVODE, useReturnHall, exch_meth, exch_intpn, passExch, useDemag
         real(8),intent(in) :: gamma, alpha_mm, tol, thres, conv_tol, dem_thres
-		real(8),dimension(ntot),intent(in) :: A0, Ms, K0, K1, K2, temperature
-        !> Optional interface exchange between materials. n_phase = 1 disables it.
+		real(8),dimension(ntot),intent(in) :: A0, Ms, K0
+		!> One value per cell, or a single zero for a term that is not used (no array per cell then)
+		real(8),dimension(:),intent(in) :: K1, K2, temperature
+!> Optional interface exchange between materials. n_phase = 1 disables it.
         integer(4),intent(in) :: n_phase
         integer(4),dimension(ntot),intent(in) :: phase_id
         real(8),dimension(n_phase,n_phase),intent(in) :: A_int

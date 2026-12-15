@@ -182,35 +182,16 @@ if ( allocated(gb_cellVol) ) deallocate( gb_cellVol )
     gb_problem%Kfact = gb_problem%K0 / ( mu0 * gb_problem%Ms )
     
     ntot = gb_problem%grid%nx * gb_problem%grid%ny * gb_problem%grid%nz
-    allocate( gb_solution%pts(ntot,3) )
-    
+
     !Analyze the mesh, if needed
     call prepareExchangeMesh( gb_problem, gb_solution )
 
-    if (( gb_problem%grid%gridType .eq. gridTypeTetrahedron ) .or. (gb_problem%grid%gridType .eq. gridTypeUnstructuredPrisms)) then
-        do i=1,gb_problem%grid%nx
-            gb_solution%pts( i, 1 ) = gb_problem%grid%pts( i, 1 )
-            gb_solution%pts( i, 2 ) = gb_problem%grid%pts( i, 2 )
-            gb_solution%pts( i, 3 ) = gb_problem%grid%pts( i, 3 )
-        end do
-    endif   
-    
     if ( gb_problem%grid%gridType .eq. gridTypeUniform ) then
         !Setup the grid
         call setupGrid( gb_problem%grid )
         
         !Set up the mesh for a uniform grid
         call buildExchangeMaps( gb_problem )
-        do k=1,gb_problem%grid%nz
-            do j=1,gb_problem%grid%ny
-                do i=1,gb_problem%grid%nx
-                    ind = i + (j-1) * gb_problem%grid%nx + (k-1) * gb_problem%grid%nx * gb_problem%grid%ny
-                    gb_solution%pts(ind,1) = gb_problem%grid%x(i,j,k)
-                    gb_solution%pts(ind,2) = gb_problem%grid%y(i,j,k)
-                    gb_solution%pts(ind,3) = gb_problem%grid%z(i,j,k)
-                end do
-            end do
-        end do
     endif
 
     
@@ -220,8 +201,8 @@ if ( allocated(gb_cellVol) ) deallocate( gb_cellVol )
 
     !Per-cell arrays that only the set-up above reads are released before the solve, which holds
     !its largest arrays later: the coordinates of a uniform grid as three 3D arrays (they are in
-    !grid%pts and solution%pts as well), the exchange constant and the phases mapped onto the grid
-    !(restoreHostExchange maps them again should the operator be rebuilt), and the DMI prefactor of
+    !grid%pts as well), the exchange constant and the phases mapped onto the grid
+!(restoreHostExchange maps them again should the operator be rebuilt), and the DMI prefactor of
     !a problem without DMI
     if ( gb_problem%grid%gridType .eq. gridTypeUniform ) then
         if ( allocated(gb_problem%grid%x) ) deallocate( gb_problem%grid%x, gb_problem%grid%y, gb_problem%grid%z )
@@ -553,8 +534,23 @@ if ( allocated(gb_cellVol) ) deallocate( gb_cellVol )
       if ( associated(gb_problem%desc_hndl_FFT_M_H) ) stat = DftiFreeDescriptor(gb_problem%desc_hndl_FFT_M_H)
   end if
 
+    !The cell centres handed back to the caller are a copy of the grid's, in the order of the
+    !cells. Nothing in the solve reads the copy, so it is made here, after the work arrays of the
+    !solve are gone, and not held through it.
+    if ( allocated(gb_solution%pts) ) deallocate( gb_solution%pts )
+    allocate( gb_solution%pts(ntot,3) )
+    if (( gb_problem%grid%gridType .eq. gridTypeTetrahedron ) .or. (gb_problem%grid%gridType .eq. gridTypeUnstructuredPrisms)) then
+        do i=1,gb_problem%grid%nx
+            gb_solution%pts( i, 1 ) = gb_problem%grid%pts( i, 1 )
+            gb_solution%pts( i, 2 ) = gb_problem%grid%pts( i, 2 )
+            gb_solution%pts( i, 3 ) = gb_problem%grid%pts( i, 3 )
+        end do
+    else if ( gb_problem%grid%gridType .eq. gridTypeUniform ) then
+        gb_solution%pts = gb_problem%grid%pts
+    endif
+
     evaluation_seconds = real(eval_end - eval_start, DP) / real(clock_rate, DP)
-    full_seconds = initialization_seconds + evaluation_seconds
+full_seconds = initialization_seconds + evaluation_seconds
     if (initialization_seconds > tiny(1.0_DP)) then
         evaluation_initialization_ratio = evaluation_seconds / initialization_seconds
     else
