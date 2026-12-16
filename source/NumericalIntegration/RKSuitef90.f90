@@ -36,7 +36,7 @@ private
 
 public :: wp, setup, range_integrate, step_integrate, interpolate, &
           global_error, statistics, reset_t_end, collect_garbage,  &
-          set_stop_on_fatal, get_saved_fatal
+          set_stop_on_fatal, get_saved_fatal, current_solution
 !starta!
 public :: rk_comm_real_1d
 type rk_comm_real_1d
@@ -970,7 +970,10 @@ recursive subroutine range_integrate_r1(comm,f,t_want,t_got,y_got,yderiv_got, &
 !
 real(kind=wp), intent(in) :: t_want                                  !indep!
 real(kind=wp), intent(out) :: t_got                                  !indep!
-real(kind=wp), dimension(:), intent(out) :: y_got, yderiv_got        !dep!
+!Y_GOT and YDERIV_GOT may be left out when the output is obtained by stepping to T_WANT
+!(no interpolation): the solution is then read in place through CURRENT_SOLUTION, which
+!saves two arrays of the size of the state and their copy at every step.
+real(kind=wp), dimension(:), intent(out), optional :: y_got, yderiv_got        !dep!
 integer, intent(out), optional :: flag
 type(rk_comm_real_1d), intent(inout) :: comm
 !
@@ -1208,7 +1211,7 @@ recursive subroutine step_integrate_r1(comm,f,t_now,y_now,yderiv_now,flag)
 real(kind=wp), intent(out) :: t_now                                  !indep!
 integer, intent(out), optional :: flag
 type(rk_comm_real_1d), intent(inout) :: comm
-real(kind=wp), dimension(:), intent(out) :: y_now, yderiv_now        !dep!
+real(kind=wp), dimension(:), intent(out), optional :: y_now, yderiv_now        !dep!
 !The following interface has been outcommented by kaki in order to update
 !for using a procedural pointer instead
 !interface
@@ -1590,7 +1593,8 @@ end do body
 if (ier < fatal) then
    t_now = comm%t; comm%at_t_end = t_now == comm%t_end
    comm%chkeff = comm%at_t_end;
-   y_now = comm%y; yderiv_now = comm%yp
+   if (present(y_now)) y_now = comm%y
+   if (present(yderiv_now)) yderiv_now = comm%yp
    comm%ymax = max(abs(comm%y),comm%ymax)
    if (ier==just_fine) then
       state = usable; call set_saved_state_r1("INTERPOLATE",state,comm)
@@ -1602,6 +1606,16 @@ end if
 call rkmsg_r1(ier,srname,nrec,comm,flag)
 !
 end subroutine step_integrate_r1
+
+subroutine current_solution(comm,y)
+!
+! Added for MagTense: the solution at the current time of the integration, in place.
+! Valid until COMM is released; not to be modified by the caller.
+!
+type(rk_comm_real_1d), intent(in) :: comm
+real(kind=wp), dimension(:), pointer :: y                            !dep!
+y => comm%y
+end subroutine current_solution
 
 
 subroutine truerr_r1(comm,f,ier)

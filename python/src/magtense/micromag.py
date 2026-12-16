@@ -66,9 +66,27 @@ class MicromagProblem:
         dem_thres: Initial value of the demag threshold is zero, i.e. it is not used.
         demag_approx: How the demagnetization field is computed. None uses the dense tensor.
                'convolution' uses an FFT convolution with the cell-averaged (Newell) demag tensor,
-               from its asymptotic expansion beyond about 10 cells (no loss of digits on large grids):
-               uniform grid only, no n_macro copies. Reduces memory usage and time.
+               from its asymptotic expansion beyond about 10 cells (no loss of digits on large grids).
+               Takes a uniform grid, or an 'unstructuredPrisms' grid that is a voxelised solid: all
+               cells the same axis-aligned box (grid_abc equal to 1e-9) with centres on one lattice of
+               that cell size (to 1e-6 of a cell); the field is then the convolution over the bounding
+               box with the empty sites left out. No tetrahedra, graded prisms or n_macro copies.
+               Reduces memory usage and time.
                With cuda=True the convolution runs on the GPU (cuFFT, single precision).
+        exch_presize: Room reserved for returning the exchange matrix that MagTense built, as
+            entries per cell: the matrix is returned in COO form (rows, columns, values) when
+            this is given, and has at most exch_presize * ntot entries (a uniform grid needs 7,
+            see exch_meth for unstructured grids). The default None returns an empty matrix,
+            which saves about 300 bytes per cell (the copy kept in the solver and the three
+            output arrays).
+        save_m: Which magnetization states are returned (and held in memory, twice, while the
+            solver runs): 'all' (default) every output time of every applied field, shape
+            (nt, ntot, nt_h_ext, 3); 'final' the last output time of every applied field,
+            (1, ntot, nt_h_ext, 3); 'last' only the last output time of the last applied field,
+            (1, ntot, 1, 3). Each state costs 24 bytes per cell in the solver and again in the
+            returned array, and an adaptive hysteresis run reserves max_steps + 1 fields, so
+            'last' is the choice for large grids; the hysteresis loop is then in ``M_avg``.
+            usereturnhall needs 'all' and overrides this.
         exch_nval: Number of values in the exchange operator matrix.
         exch_nrow: Number of rows in the exchange operator matrix.
         exch_meth: Exchange operator of an unstructured grid ('tetrahedron', 'unstructuredPrisms').
@@ -291,7 +309,7 @@ class MicromagProblem:
             exch_intpn: str | None = "extended",
             exch_meth: str | None = None,
             exch_weigh: float = 8,
-            exch_presize: int = 12,
+            exch_presize: int | None = None,
             passexch: int = 0,
             filename: str = "t",
             cuda: bool = False,
@@ -303,6 +321,7 @@ class MicromagProblem:
             # Set it to True to have run_simulation return H_exc/H_ext/H_dem/H_ani; leaving it
             # off also avoids allocating four more (nt, ntot, nt_h_ext, 3) arrays.
             usereturnhall: bool = False,
+            save_m: str = "all",
             N_ave: tuple[int] = (1, 1, 1),
             t_alpha: np.ndarray = np.zeros(1),  # noqa: B008
             alpha_fct=lambda t: np.atleast_2d(t).T * 0,
@@ -375,13 +394,13 @@ class MicromagProblem:
         self.passexch = passexch
         self.usereturnhall = usereturnhall
         self.useavgn = useavgn
-        self.exch_presize = exch_presize
+        # None: the exchange matrix is not returned, and no room is reserved for it
+        self.exch_presize = 0 if exch_presize is None else int(exch_presize)
 
         self.nt_conv = nt_conv
 
         self.usereturnhall = usereturnhall
         self.usereturnhall = usereturnhall
-        self.exch_presize = exch_presize
 
         # Set grid, solver and problem type
         self.grid_type = grid_type
@@ -561,6 +580,12 @@ class MicromagProblem:
         self.usedemag = int(usedemag)
         self.useavgn = int(useavgn)
         self.usereturnhall = int(usereturnhall)
+        if save_m not in ("all", "final", "last"):
+            raise ValueError("save_m must be 'all', 'final' or 'last'")
+        self.save_m = save_m
+        #: Volume average of Ms*m [A/m] at the final state of every applied field of the last run,
+        #: shape (nt_h_ext, 3). Available with every save_m.
+        self.M_avg = None
         self.N_ave = np.array(N_ave, dtype=np.int32, order="F")
 
 
@@ -698,7 +723,7 @@ class MicromagProblem:
             self._exch_cols = np.asarray(val, dtype=np.int32, order="F")
 
     # The per-cell arrays that only some grids or some terms of the problem use (grid_pts, grid_abc,
-    # K0_arr, CrysAxis) are stored as None until they are given. The properties return the
+    # K0_arr, CrysAxis), and K1, K2 and T while they are zero, are stored as None until they are given.The properties return the
     # documented default array, created on first access, and the solver is handed a one-row
     # placeholder instead (see _optional_array), so that a feature that is not used costs no
     # memory per cell: on a uniform grid these four are 264 bytes per cell.
@@ -706,6 +731,19 @@ class MicromagProblem:
         """The array stored under name, or the placeholder if it was never given or accessed."""
         val = getattr(self, name)
         return placeholder if val is None else val
+
+    def _per_cell_or_zero(self, name: str) -> np.ndarray:
+        """K1, K2 or T for the solver: one value per cell, or a single zero while it is not used."""
+        val = getattr(self, name)
+        return np.zeros(1) if val is None else val.reshape(-1, order="F")
+
+    def _m0_flat(self) -> np.ndarray:
+        """m0 as the solver takes it, all x, then all y, then all z. That is the memory of the
+        (ntot, 3) array in column order, so no copy is made of an array stored that way."""
+        m0 = self.m0
+        if m0.flags.f_contiguous:
+            return m0.reshape(-1, order="F")
+        return np.concatenate((m0[:, 0], m0[:, 1], m0[:, 2]), axis=None)
 
     @property
     def grid_pts(self) -> list | np.ndarray | None:
@@ -820,15 +858,18 @@ class MicromagProblem:
 
     @property
     def T(self) -> int | float | list | np.ndarray | None:
+        if self._T is None:
+            self._T = np.zeros((self.ntot,), dtype=np.float64, order="F")
         return self._T
 
     @T.setter
     def T(self, val: int | float | list | np.ndarray | None) -> None:
-        if val is None:
-            self._T = 0.0 + np.zeros(self.ntot, dtype=np.float64, order="F")
+        if val is None or (isinstance(val, (int, float)) and val == 0):
+            # not used: no array per cell until the property is read (see _optional_array)
+            self._T = None
 
         elif isinstance(val, (int, float)):
-            self._T = val + np.zeros(self.ntot, dtype=np.float64, order="F")
+            self._T = val + np.zeros((self.ntot,), dtype=np.float64, order="F")
 
         else:
             assert np.asarray(val).shape == (self.ntot,)
@@ -868,15 +909,18 @@ class MicromagProblem:
 
     @property
     def K1(self) -> int | float | list | np.ndarray | None:
+        if self._K1 is None:
+            self._K1 = np.zeros((self.ntot, 1), dtype=np.float64, order="F")
         return self._K1
 
     @K1.setter
     def K1(self, val: int | float | list | np.ndarray | None) -> None:
-        if val is None:
-            self._K1 = 0.0 + np.zeros(shape=(self.ntot, 1), dtype=np.float64, order="F")
+        if val is None or (isinstance(val, (int, float)) and val == 0):
+            # not used: no array per cell until the property is read (see _optional_array)
+            self._K1 = None
 
         elif isinstance(val, (int, float)):
-            self._K1 = val + np.zeros(shape=(self.ntot, 1), dtype=np.float64, order="F")
+            self._K1 = val + np.zeros((self.ntot, 1), dtype=np.float64, order="F")
 
         else:
             assert np.asarray(val).shape == (self.ntot, 1)
@@ -884,15 +928,18 @@ class MicromagProblem:
 
     @property
     def K2(self) -> int | float | list | np.ndarray | None:
+        if self._K2 is None:
+            self._K2 = np.zeros((self.ntot, 1), dtype=np.float64, order="F")
         return self._K2
 
     @K2.setter
     def K2(self, val: int | float | list | np.ndarray | None) -> None:
-        if val is None:
-            self._K2 = 0.0 + np.zeros(shape=(self.ntot, 1), dtype=np.float64, order="F")
+        if val is None or (isinstance(val, (int, float)) and val == 0):
+            # not used: no array per cell until the property is read (see _optional_array)
+            self._K2 = None
 
         elif isinstance(val, (int, float)):
-            self._K2 = val + np.zeros(shape=(self.ntot, 1), dtype=np.float64, order="F")
+            self._K2 = val + np.zeros((self.ntot, 1), dtype=np.float64, order="F")
 
         else:
             assert np.asarray(val).shape == (self.ntot, 1)
@@ -1236,7 +1283,7 @@ class MicromagProblem:
 
         Checked at run time because T may be set after the solver.
         """
-        if self._solver == 3 and np.any(np.asarray(self.T) > 0):
+        if self._solver == 3 and self._T is not None and np.any(self._T > 0):
             raise ValueError(
                 "solver='explicit' uses the energy minimizer, which cannot include the thermal "
                 "field, but the temperature T is above zero. Use solver='explicit_ll' to relax "
@@ -1318,14 +1365,25 @@ class MicromagProblem:
             return {"nt_h": int(nt), "ntot_h": int(self.ntot), "nt_hext_h": int(nt_h_ext_out)}
         return {"nt_h": 1, "ntot_h": 1, "nt_hext_h": 1}
 
+    def _m_output_extents(self, nt: int, nt_h_ext_out: int) -> dict:
+        """The save_m code and the matching extents of the returned magnetization array."""
+        mode = "all" if self.usereturnhall else self.save_m
+        if mode == "final":
+            return {"save_m": 1, "nt_m": 1, "nt_hext_m": int(nt_h_ext_out)}
+        if mode == "last":
+            return {"save_m": 2, "nt_m": 1, "nt_hext_m": 1}
+        return {"save_m": 0, "nt_m": int(nt), "nt_hext_m": int(nt_h_ext_out)}
+
     def _store_diagnostics(self, result: list, n_accepted: int | None = None) -> None:
-        """Pop the seven trailing outputs off a Fortran result list onto the problem.
+        """Pop the eight trailing outputs off a Fortran result list onto the problem.
 
         The Fortran entry point returns E_out, n_feval, min_iter, min_torque, min_status, min_eig and
-        the applied fields of every step after the historical outputs. They are kept off the returned list so that its layout, which
+        the applied fields and the average magnetization of every step after the historical outputs. They are kept off the returned list so that its layout, which
         callers index by position, does not change. For an adaptive run only the accepted field
         steps are kept.
         """
+        M_avg = np.asarray(result.pop())
+        self.M_avg = M_avg[:n_accepted] if n_accepted is not None else M_avg
         H_ext_applied = np.asarray(result.pop())
         self.H_ext_applied = H_ext_applied[:n_accepted] if n_accepted is not None else H_ext_applied
         min_eig = np.asarray(result.pop())
@@ -1501,21 +1559,22 @@ class MicromagProblem:
             a0=self.A0,
             ms=self.Ms,
             k0=self.K0,
-            k1=self.K1,
-            k2=self.K2,
-            k0_arr=self._optional_array("_K0_arr", np.zeros((1, 6, 3), order="F")),
+            k1=self._per_cell_or_zero("_K1"),
+            k2=self._per_cell_or_zero("_K2"),
+k0_arr=self._optional_array("_K0_arr", np.zeros((1, 6, 3), order="F")),
             crysaxis=self._optional_array("_CrysAxis", np.asfortranarray(np.eye(3)[np.newaxis])),
             gamma=self.gamma,
             alpha_mm=self.alpha_mm,
-            temperature=self.T,
-            nt_hext=nt_h_ext,
+            temperature=self._per_cell_or_zero("_T"),
+nt_hext=nt_h_ext,
             nt_hext_out = nt_h_ext_out,
             **self._field_output_extents(nt, nt_h_ext_out),
+            **self._m_output_extents(nt, nt_h_ext_out),
             hext=h_ext,
             nt=nt,
             t=np.linspace(0, t_end, nt),
-            m0=np.concatenate((self.m0[:, 0], self.m0[:, 1], self.m0[:, 2]), axis=None),
-            dem_thres=self.dem_thres,
+            m0=self._m0_flat(),
+dem_thres=self.dem_thres,
             usecuda=self.cuda,
             dem_appr=self.dem_appr,
             n_ret=self.N_ret,
@@ -1686,21 +1745,22 @@ class MicromagProblem:
             a0=self.A0,
             ms=self.Ms,
             k0=self.K0,
-            k1=self.K1,
-            k2=self.K2,
-            k0_arr=self._optional_array("_K0_arr", np.zeros((1, 6, 3), order="F")),
+            k1=self._per_cell_or_zero("_K1"),
+            k2=self._per_cell_or_zero("_K2"),
+k0_arr=self._optional_array("_K0_arr", np.zeros((1, 6, 3), order="F")),
             crysaxis=self._optional_array("_CrysAxis", np.asfortranarray(np.eye(3)[np.newaxis])),
             gamma=self.gamma,
             alpha_mm=self.alpha_mm,
-            temperature=self.T,
-            nt_hext=nt_h_ext,
+            temperature=self._per_cell_or_zero("_T"),
+nt_hext=nt_h_ext,
             nt_hext_out = nt_h_ext_out,
             **self._field_output_extents(self.nt, nt_h_ext_out),
+            **self._m_output_extents(self.nt, nt_h_ext_out),
             hext=H_ext,
             nt=self.nt,
             t=self.t,
-            m0=np.concatenate((self.m0[:, 0], self.m0[:, 1], self.m0[:, 2]), axis=None),
-            dem_thres=self.dem_thres,
+            m0=self._m0_flat(),
+dem_thres=self.dem_thres,
             usecuda=self.cuda,
             dem_appr=self.dem_appr,
             n_ret=self.N_ret,
@@ -1921,21 +1981,22 @@ class MicromagProblem:
             a0=self.A0,
             ms=self.Ms,
             k0=self.K0,
-            k1=self.K1,
-            k2=self.K2,
-            k0_arr=self._optional_array("_K0_arr", np.zeros((1, 6, 3), order="F")),
+            k1=self._per_cell_or_zero("_K1"),
+            k2=self._per_cell_or_zero("_K2"),
+k0_arr=self._optional_array("_K0_arr", np.zeros((1, 6, 3), order="F")),
             crysaxis=self._optional_array("_CrysAxis", np.asfortranarray(np.eye(3)[np.newaxis])),
             gamma=self.gamma,
             alpha_mm=self.alpha_mm,
-            temperature=self.T,
-            nt_hext=nt_h_ext,
+            temperature=self._per_cell_or_zero("_T"),
+nt_hext=nt_h_ext,
             nt_hext_out=nt_h_ext_out,
             **self._field_output_extents(self.nt, nt_h_ext_out),
+            **self._m_output_extents(self.nt, nt_h_ext_out),
             hext=h_ext,
             nt=self.nt,
             t=self.t,
-            m0=np.concatenate((self.m0[:, 0], self.m0[:, 1], self.m0[:, 2]), axis=None),
-            dem_thres=self.dem_thres,
+            m0=self._m0_flat(),
+dem_thres=self.dem_thres,
             usecuda=self.cuda,
             dem_appr=self.dem_appr,
             n_ret=self.N_ret,

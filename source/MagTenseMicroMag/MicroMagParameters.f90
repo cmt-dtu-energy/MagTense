@@ -194,8 +194,10 @@ include "mkl_dfti.f90"
         integer :: useCuda                                      !> Defines whether to attempt using CUDA or not
         integer :: useCVODE                                     !> Defines whether to attempt using CVODE or not
         integer :: useDemag                                     !> Defines whether to include the demagnetization field in the calculations or not
+        logical :: returnExchMat = .true.                       !> Keep the exchange operator in COO form for the caller (solution%gridinfo%Exch_mat_*); false drops that copy once the operator is set up
         integer :: useReturnHall                                !> Defines whether to return all the specific H-fields (exchange, demag) �(true) or not (false)
         integer :: useAvgN                                      !> Defines wether to use volume avergared demag tensor for the prism (True) or not (False)
+        integer :: saveM = 0                                    !> Which states solution%M_out keeps: saveMAll every output time of every applied field, saveMFinal the last output time of every applied field, saveMLast only the last output time of the last applied field
         integer :: passExch                                     !> Defines whether the exchange matrix is passed from Matlab/Python (true) or calculated localled (false).
         logical :: useExchange = .true.                         !> Not an input: set to false when the exchange operator is identically zero (A0 = 0 in every tile, or a uniform grid of one cell in total, i.e. a macrospin), so that the exchange field is not evaluated
         integer :: demag_approximation                          !> Flag for how to approximate the demagnetization tensor as specified in the parameters below
@@ -368,7 +370,8 @@ include "mkl_dfti.f90"
         complex(kind=4),dimension(:),allocatable :: HmX_c,HmY_c,HmZ_c      !> Complex version of the demag field, used for the Fourier cut-off approach
         
         real(DP),dimension(:),allocatable :: t_out          !> Output times at which the solution was computed
-        real(DP),dimension(:,:,:,:),allocatable :: M_out    !> The magnetization at each of these times (nt,ntot,nt_Hext,3)
+        real(DP),dimension(:,:,:,:),allocatable :: M_out    !> The magnetization at each of these times (nt,ntot,nt_Hext,3); (1,ntot,nt_Hext,3) with saveMFinal and (1,ntot,1,3) with saveMLast
+        real(DP),dimension(:,:),allocatable :: M_avg        !> Volume average of Ms*m at the last output time of each applied field (nt_Hext,3) [A/m]
         real(DP),dimension(:,:,:,:),allocatable :: H_exc    !> The exchange field at each of these times (nt,ntot,nt_Hext,3)
         real(DP),dimension(:,:,:,:),allocatable :: H_ext    !> The external field at each of these times (nt,ntot,nt_Hext,3)
         real(DP),dimension(:,:,:,:),allocatable :: H_dem    !> The demagnetization field at each of these times (nt,ntot,nt_Hext,3)
@@ -404,12 +407,13 @@ include "mkl_dfti.f90"
     integer,parameter :: MicroMagExchInterpnExtended=1,MicroMagExchInterpnCompact=2
     integer,parameter :: useCudaTrue=1,useCudaFalse=0
     integer,parameter :: DemagApproximationNothing=1,DemagApproximationThreshold=2,DemagApproximationFFTThreshold=3,DemagApproximationThresholdFraction=4,DemagApproximationFFTThresholdFraction=5
-    integer,parameter :: DemagApproximationConvolution=6 !> Uniform grid only: FFT convolution with the Newell tensor (DemagConvolution), no dense tensor is stored
+    integer,parameter :: DemagApproximationConvolution=6 !> Uniform grid, or prisms of equal cells on one lattice: FFT convolution with the Newell tensor (DemagConvolution), no dense tensor is stored
     integer,parameter :: DemagTensorReturnNot=1,DemagTensorReturnMemory=2
     !!@todo Do NOT have useCVODETrue/-False variables both here and in IntegrationDataTypes.
     integer,parameter :: useCVODETrue=1,useCVODEFalse=0
     integer,parameter :: passExchTrue=1,passExchFalse=0
     integer,parameter :: useReturnHallTrue=1,useReturnHallFalse=0
+    integer,parameter :: saveMAll=0,saveMFinal=1,saveMLast=2
     integer,parameter :: useDemagTrue=1,useDemagFalse=0
     integer, parameter :: useAvgNTrue=1, useAvgNFalse=0
 

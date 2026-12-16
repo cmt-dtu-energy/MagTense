@@ -116,6 +116,7 @@ function M = exchange_matrix(g, method, pbc, p)
 % The exchange matrix MagTense builds for the grid g (A0 uniform), as a sparse array.
 N = size(g.cen, 1);
 problem = DefaultMicroMagProblem(N, 1, 1);
+problem = problem.setReturnExchangeMatrix(true);   % the test reads GridInfo.ExchMat_*
 if strcmp(g.type, 'tet')
     problem = problem.setMicroMagGridTetrahedron(g.nodes, g.ele);
     problem.grid_L = max(g.nodes, [], 1) - min(g.nodes, [], 1);

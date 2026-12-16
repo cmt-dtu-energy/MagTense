@@ -93,9 +93,9 @@ def initial_state(ntot: int) -> np.ndarray:
 def grid_settings(grid: str) -> dict:
     """The MicromagProblem arguments that describe each grid."""
     if grid == 'uniform':
-        return dict(res=[n_side] * 3, grid_type='uniform', grid_L=[L] * 3)
+        return dict(res=[n_side] * 3, grid_type='uniform', grid_L=[L] * 3, exch_presize=12)
     if grid == 'macrospin':
-        return dict(res=[1, 1, 1], grid_type='uniform', grid_L=[L] * 3)
+        return dict(res=[1, 1, 1], grid_type='uniform', grid_L=[L] * 3, exch_presize=12)
     if grid == 'unstructuredPrisms':
         a = L / n_side
         centres = (np.arange(n_side) + 0.5) * a - L / 2

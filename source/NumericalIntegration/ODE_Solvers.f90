@@ -132,8 +132,10 @@ module ODE_Solvers
         
         real,dimension(:),allocatable :: thres          !>arrays used by the initiater     
         real,dimension(:),allocatable :: y_last         !>Array containing the solution in the last returned convergence timestep (convergence test only)
-        real,dimension(neq) :: y_step                   !>Array containing the solution in the current timestep
-        real,dimension(neq) :: yderiv_step              !>Array containing dy/dt in the current timestep
+        real,dimension(:),pointer :: y_step             !>The solution in the current timestep: RKSuite's own array (inPlace) or y_own
+        real,dimension(:),allocatable,target :: y_own   !>Own copy of the solution, when it is interpolated or normalised here
+        real,dimension(:),allocatable :: yderiv_step    !>Array containing dy/dt in the current timestep (not inPlace)
+        logical :: inPlace                              !>Whether the solution is read in RKSuite's own array
         real,dimension(:),allocatable :: y_norm         !>Array of vector magnitudes used for normalising y_step. neq/3 = ntot
         real,dimension(nt+nt_conv) :: t_comb            !>The concatenated time array of the output times and the convergence times
         real,dimension(nt+nt_conv) :: t_comb_out        !>The concatenated time array of the output times and the convergence times
@@ -218,7 +220,18 @@ module ODE_Solvers
         !First time is the same as the input
         t_out(1) = t(1)
         y_out(:,1) = ystart
-        y_step = ystart         !Initialize y_step with the starting magnetization
+        !The current solution. RKSuite steps to the requested times exactly, so its own array holds
+        !the solution there and is read in place: no second and third array of the size of the state
+        !and no copy of them at every step. An interpolated solution, and one that is normalised here
+        !after each step (thermal run), needs its own array.
+        inPlace = ( .not. interp .and. .not. includeThermal )
+        if ( inPlace ) then
+            call current_solution( setup_comm, y_step )
+        else
+            allocate( y_own(neq), yderiv_step(neq) )
+            y_own = ystart
+            y_step => y_own
+        endif
 
 
         !Allocate norm array
@@ -231,7 +244,11 @@ module ODE_Solvers
         k = 2
         !Call the integrator
         do i=2,size(t_comb_unique)                
-            call range_integrate( setup_comm, fct, t_comb_unique(i), t_step, y_step, yderiv_step, flag )
+            if ( inPlace ) then
+                call range_integrate( setup_comm, fct, t_comb_unique(i), t_step, flag=flag )
+            else
+                call range_integrate( setup_comm, fct, t_comb_unique(i), t_step, y_step, yderiv_step, flag )
+            endif
 
             if ( includeThermal ) then
                 y_norm = sqrt(y_step(1:ntot)**2 + y_step(ntot+1:2*ntot)**2 + y_step(2*ntot+1:3*ntot)**2)
@@ -244,7 +261,11 @@ module ODE_Solvers
             message_flag = 0
             !Keep integrating until we reach the target time
             do while (t_step .lt. t_comb_unique(i))
-                call range_integrate( setup_comm, fct, t_comb_unique(i), t_step, y_step, yderiv_step, flag )
+                if ( inPlace ) then
+                    call range_integrate( setup_comm, fct, t_comb_unique(i), t_step, flag=flag )
+                else
+                    call range_integrate( setup_comm, fct, t_comb_unique(i), t_step, y_step, yderiv_step, flag )
+                endif
 
                 !Check flag and handle warnings/errors
                 if (flag .eq. 1) then

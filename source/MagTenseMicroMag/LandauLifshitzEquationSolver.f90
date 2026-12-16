@@ -45,12 +45,25 @@
     type(MicroMagSolution),pointer :: gb_solution => null()
     type(MicroMagProblem),pointer :: gb_problem => null()
     
+    !>Work arrays, allocated on first use: the effective field by a field evaluation that does not sum
+    !>straight into the caller's array (see computeHeff), the rest by the Landau-Lifshitz right-hand side
     real(DP),dimension(:),allocatable :: crossX,crossY,crossZ   !>Cross product terms
-    real(DP),dimension(:),allocatable :: HeffX,HeffY,HeffZ      !>Effective fields
+real(DP),dimension(:),allocatable :: HeffX,HeffY,HeffZ      !>Effective fields
     real(DP),dimension(:),allocatable :: HeffX2,HeffY2,HeffZ2      !>Effective fields
     real(DP),dimension(:),allocatable :: gb_cellVol             !>Cell volumes [m^3], filled on first use by computeEnergies
     type(DemagConvolutionPlan) :: gb_demagConv                  !>FFT kernel of the demag convolution (DemagApproximationConvolution only)
     integer :: n_feval_count = 0                                !>Effective-field evaluations since the last reset (see relaxAtField)
+    !>The energy terms that the minimizer's field evaluation formed in the pass that summed the field
+    !>(see fieldSumAndEnergies), valid until the next field evaluation that does not form them
+    real(DP),dimension(5) :: gb_E_fused = 0.0_DP
+    logical :: gb_E_fused_valid = .false.
+    !>Which anisotropy term the problem has, found on first use in a solve: -1 not yet known, 0 none,
+    !>1 uniaxial (K0), 2 the general expansion (Kfact_arr)
+    integer :: gb_aniso_kind = -1
+    !>The uniform applied field that HhX/HhY/HhZ were last filled with (static solvers); the fill is
+    !>skipped while the field has not changed
+    real(DP),dimension(3) :: gb_hext_filled = 0.0_DP
+    logical :: gb_hext_filled_valid = .false.
     !>History of the secant predictor (min_predictor): the two most recent converged equilibria and
     !>the applied fields they were found at. pred_n counts how many of the two slots are filled.
     real(DP),dimension(:),allocatable :: pred_m1, pred_m2      !>Last and second-last converged equilibrium
@@ -67,6 +80,7 @@
     real(DP) :: gb_abort_dM = 0.0_DP
     real(DP),dimension(3) :: gb_abort_ref = 0.0_DP
     logical :: gb_exch_gpu = .false.                            !>The exchange field is computed on the GPU (see initExchangeGpu)
+    logical :: gb_exch_host_released = .false.                  !>The host copy of the exchange operator was released after its upload (see releaseHostExchange)
     logical :: gb_dmi_gpu = .false.                             !>The DMI field is added on the GPU with the exchange field
     logical :: gb_demag_gpu = .false.                           !>The FFT demag convolution is computed on the GPU (see initDemagConvKernel)
     integer,parameter :: par_grain = 16384                      !>Cells per task of the taskloops over the cells (see computeHeff)
@@ -79,7 +93,9 @@
     private :: gb_solution,gb_problem,crossX,crossY,crossZ,HeffX,HeffY,HeffZ,HeffX2,HeffY2,HeffZ2,gb_cellVol,gb_demagConv,n_feval_count
     private :: pred_m1,pred_m2,pred_H1,pred_H2,pred_n,pred_tau,pred_u,pred_ratio_max,pred_dm_max
     private :: gb_metric_w,gb_abort_dM,gb_abort_ref,gb_exch_gpu,gb_dmi_gpu,gb_demag_gpu,par_grain,gb_exch_diag
+    private :: gb_exch_host_released
     private :: gb_stt_ptr,gb_stt_col,gb_stt_val
+    private :: gb_E_fused,gb_E_fused_valid,gb_aniso_kind,gb_hext_filled,gb_hext_filled_valid
 
     contains
     
@@ -130,8 +146,13 @@
 
     !A solve stopped by abortMagTense returns to MATLAB without reaching the deallocations at the
     !end of this routine, so release any module work arrays it left behind before starting
-    if ( allocated(crossX) ) deallocate( crossX, crossY, crossZ, HeffX, HeffY, HeffZ, HeffX2, HeffY2, HeffZ2 )
-    if ( allocated(gb_cellVol) ) deallocate( gb_cellVol )
+    if ( allocated(crossX) ) deallocate( crossX, crossY, crossZ, HeffX2, HeffY2, HeffZ2 )
+    if ( allocated(HeffX) ) deallocate( HeffX, HeffY, HeffZ )
+if ( allocated(gb_cellVol) ) deallocate( gb_cellVol )
+    !What the previous solve in this process found out about its own problem
+    gb_E_fused_valid = .false.
+    gb_aniso_kind = -1
+    gb_hext_filled_valid = .false.
     call freeDemagConvolution( gb_demagConv ) ! edit by Juliane, jbjbu@dtu.dk
 #if USE_CUDA
     if ( gb_demag_gpu ) call cudaDemagConvDestroy()
@@ -146,9 +167,10 @@
     else
         gb_problem%Jfact = gb_problem%A0 / ( mu0 * gb_problem%Ms )
     endif
-    !"D" : Dzyaloshinskii-Moriya term, mu0 Ms H = A_dmi m (see addDMIField)
+    !"D" : Dzyaloshinskii-Moriya term, mu0 Ms H = A_dmi m (see addDMIField). Whether there is a DMI
+    !operator is known once the interaction matrices are built; without one it is released there
     gb_problem%Dfact = 1.0_DP / ( mu0 * gb_problem%Ms )
-    !Spin-orbit torque: H_D sigma per cell (see addSOTField)
+!Spin-orbit torque: H_D sigma per cell (see addSOTField)
     call setupSOT( gb_problem )
     !Slonczewski torque: b_J and the unit fixed-layer direction per cell (see addSloncField)
     call setupSlonc( gb_problem )
@@ -160,51 +182,36 @@
     gb_problem%Kfact = gb_problem%K0 / ( mu0 * gb_problem%Ms )
     
     ntot = gb_problem%grid%nx * gb_problem%grid%ny * gb_problem%grid%nz
-    allocate( gb_solution%pts(ntot,3) )
-    
+
     !Analyze the mesh, if needed
     call prepareExchangeMesh( gb_problem, gb_solution )
 
-    if (( gb_problem%grid%gridType .eq. gridTypeTetrahedron ) .or. (gb_problem%grid%gridType .eq. gridTypeUnstructuredPrisms)) then
-        do i=1,gb_problem%grid%nx
-            gb_solution%pts( i, 1 ) = gb_problem%grid%pts( i, 1 )
-            gb_solution%pts( i, 2 ) = gb_problem%grid%pts( i, 2 )
-            gb_solution%pts( i, 3 ) = gb_problem%grid%pts( i, 3 )
-        end do
-    endif   
-    
     if ( gb_problem%grid%gridType .eq. gridTypeUniform ) then
         !Setup the grid
         call setupGrid( gb_problem%grid )
         
         !Set up the mesh for a uniform grid
-        allocate( gb_problem%A0_map(gb_problem%grid%nx,gb_problem%grid%ny,gb_problem%grid%nz) )
-        if ( allocated(gb_problem%phase_id) ) &
-            allocate( gb_problem%phase_map(gb_problem%grid%nx,gb_problem%grid%ny,gb_problem%grid%nz) )
-        if ( gb_problem%grid%gridType .eq. gridTypeUniform ) then   
-            do k=1,gb_problem%grid%nz
-                do j=1,gb_problem%grid%ny            
-                    do i=1,gb_problem%grid%nx
-                        ind = i + (j-1) * gb_problem%grid%nx + (k-1) * gb_problem%grid%nx * gb_problem%grid%ny
-                        gb_solution%pts(ind,1) = gb_problem%grid%x(i,j,k)
-                        gb_solution%pts(ind,2) = gb_problem%grid%y(i,j,k)
-                        gb_solution%pts(ind,3) = gb_problem%grid%z(i,j,k)
-                    
-                        gb_problem%A0_map(i,j,k) = gb_problem%A0(ind)
-                        if ( allocated(gb_problem%phase_id) ) &
-                            gb_problem%phase_map(i,j,k) = gb_problem%phase_id(ind)
-                    end do
-                end do
-            end do
-        endif
+        call buildExchangeMaps( gb_problem )
     endif
-        
+
     
     call displayGUIMessage( 'Initializing matrices' )
     !Calculate the interaction matrices
     call initializeInteractionMatrices( gb_problem, gb_solution )
-    
-    !write(prog_str,'(A37, F8.4, A5)') 'Demagnetization tensor memory usage: ', 6*storage_size(gb_problem%Kxx)*ntot/(8*2**30), ' gigabytes'
+
+    !Per-cell arrays that only the set-up above reads are released before the solve, which holds
+    !its largest arrays later: the coordinates of a uniform grid as three 3D arrays (they are in
+    !grid%pts as well), the exchange constant and the phases mapped onto the grid
+!(restoreHostExchange maps them again should the operator be rebuilt), and the DMI prefactor of
+    !a problem without DMI
+    if ( gb_problem%grid%gridType .eq. gridTypeUniform ) then
+        if ( allocated(gb_problem%grid%x) ) deallocate( gb_problem%grid%x, gb_problem%grid%y, gb_problem%grid%z )
+        if ( allocated(gb_problem%A0_map) ) deallocate( gb_problem%A0_map )
+        if ( allocated(gb_problem%phase_map) ) deallocate( gb_problem%phase_map )
+    endif
+    if ( .not. gb_problem%useDMI .and. allocated(gb_problem%Dfact) ) deallocate( gb_problem%Dfact )
+
+!write(prog_str,'(A37, F8.4, A5)') 'Demagnetization tensor memory usage: ', 6*storage_size(gb_problem%Kxx)*ntot/(8*2**30), ' gigabytes'
     !call displayGUIMessage( trim(prog_str) )    
     
     if ( gb_problem%useDemag .eq. useDemagTrue ) then
@@ -341,12 +348,12 @@
         nt_Hext = 1
     endif
 
-    !The thermal prefactor is needed by updateThermalField for every solver type, so it is
-    !always allocated. Leaving it unallocated for the explicit solver crashed the solution.
+    !The thermal prefactor is read by updateThermalField, for every solver type, and only there:
+    !the field is drawn only with includeThermal, so the prefactor is allocated only then.
     if ( allocated(gb_problem%Tfact) ) deallocate( gb_problem%Tfact )
-    allocate( gb_problem%Tfact(ntot) )
     if (gb_problem%includeThermal) then
-        ! Calculate the prefactor for the thermal magnetic field
+        allocate( gb_problem%Tfact(ntot) )
+! Calculate the prefactor for the thermal magnetic field
         ! The stochastic field is redrawn once per element of the time array that the ODE driver
         ! actually steps on, and that array is the union of the requested output times t and the
         ! convergence-check times t_conv (see MagTense_ODE_RKSuite, which merges the two with
@@ -412,14 +419,27 @@
         deallocate( volCells )
         !print *, "Finished calculating thermal prefactor"
         !print *, 'Tfact', gb_problem%Tfact(1)   ! Just for debugging
-    else
-        gb_problem%Tfact = 0
     end if
 
     !One slot: the field loops move the result of each applied field into gb_solution%M_out before
     !the next field is relaxed, so a slot per field would only hold every saved state a second time
     allocate(M_out(3*ntot,nt,1))
-    allocate(gb_solution%M_out(size(gb_problem%t),ntot,nt_Hext,3))
+    !The states handed back: every output time of every applied field, or, to save memory, only
+    !the last output time of every field or of the last field (saveM). A fields-returning run
+    !needs them all.
+    if ( gb_problem%useReturnHall .eq. useReturnHallTrue ) gb_problem%saveM = saveMAll
+    select case ( gb_problem%saveM )
+    case ( saveMFinal )
+        allocate(gb_solution%M_out(1,ntot,nt_Hext,3))
+    case ( saveMLast )
+        allocate(gb_solution%M_out(1,ntot,1,3))
+    case default
+        gb_problem%saveM = saveMAll
+        allocate(gb_solution%M_out(size(gb_problem%t),ntot,nt_Hext,3))
+    end select
+    if ( allocated(gb_solution%M_avg) ) deallocate( gb_solution%M_avg )
+    allocate( gb_solution%M_avg(nt_Hext,3) )
+    gb_solution%M_avg = 0.
     !Zero the returned arrays rather than relying on the solve loop to fill them. With
     !dummy_run set that loop is skipped entirely and these were copied out to the caller as
     !whatever happened to be in memory. It also covers the adaptive solver, which fills only
@@ -514,8 +534,23 @@
       if ( associated(gb_problem%desc_hndl_FFT_M_H) ) stat = DftiFreeDescriptor(gb_problem%desc_hndl_FFT_M_H)
   end if
 
+    !The cell centres handed back to the caller are a copy of the grid's, in the order of the
+    !cells. Nothing in the solve reads the copy, so it is made here, after the work arrays of the
+    !solve are gone, and not held through it.
+    if ( allocated(gb_solution%pts) ) deallocate( gb_solution%pts )
+    allocate( gb_solution%pts(ntot,3) )
+    if (( gb_problem%grid%gridType .eq. gridTypeTetrahedron ) .or. (gb_problem%grid%gridType .eq. gridTypeUnstructuredPrisms)) then
+        do i=1,gb_problem%grid%nx
+            gb_solution%pts( i, 1 ) = gb_problem%grid%pts( i, 1 )
+            gb_solution%pts( i, 2 ) = gb_problem%grid%pts( i, 2 )
+            gb_solution%pts( i, 3 ) = gb_problem%grid%pts( i, 3 )
+        end do
+    else if ( gb_problem%grid%gridType .eq. gridTypeUniform ) then
+        gb_solution%pts = gb_problem%grid%pts
+    endif
+
     evaluation_seconds = real(eval_end - eval_start, DP) / real(clock_rate, DP)
-    full_seconds = initialization_seconds + evaluation_seconds
+full_seconds = initialization_seconds + evaluation_seconds
     if (initialization_seconds > tiny(1.0_DP)) then
         evaluation_initialization_ratio = evaluation_seconds / initialization_seconds
     else
@@ -597,11 +632,9 @@
           call predictorRecord( gb_problem%Hext(i,2:4), M_out(:,nt,1), gb_solution%min_status(i), ntot )
 
           !Store the solution
-          gb_solution%M_out(:,:,i,1) =  transpose( M_out(1:ntot,:,1) )
-          gb_solution%M_out(:,:,i,2) =  transpose( M_out((ntot+1):2*ntot,:,1) )
-          gb_solution%M_out(:,:,i,3) =  transpose( M_out((2*ntot+1):3*ntot,:,1)  )
+          call storeFieldState( M_out(:,:,1), ntot, nt, i )
 
-          call StoreHeffComponents ( gb_problem, gb_solution )
+          call StoreHeffComponents ( gb_problem, gb_solution, M_out(:,:,1) )
       enddo
 
       gb_problem%nHextAccepted = nt_Hext
@@ -672,8 +705,10 @@
     integer :: i_acc, i_trial, n_reject, n_reject_total
     real(DP) :: H_delta(3), H_dir(3), H_current(3), H_trial(3), H_remaining(3)
     real(DP) :: H_distance, remaining_distance, dH, dH_initial, dH_step, dH_initial_T, dH_T, dH_step_T, dM, m_parallel_before, m_parallel_trial
-    real(DP),dimension(:),allocatable :: m_before, m_accepted, m_trial
-    logical :: reject_step, reached_end, sign_change, switch_reject, nonconv_reject, trial_converged, switched, short_circuit
+    !The last accepted state. The state before a trial is the same state, and the trial is read
+    !where relaxAtField left it, in the last column of M_out: neither is copied.
+    real(DP),dimension(:),allocatable :: m_accepted
+logical :: reject_step, reached_end, sign_change, switch_reject, nonconv_reject, trial_converged, switched, short_circuit
     real(DP) :: bracket_dH, dH_pre_switch, factor, lam_prev, lam_acc, lam_max, s_prev, s_acc, slope, d_sw, nfev_prev
     integer :: n_rej_dM, n_rej_sign, n_rej_conv, n_floor_accept, n_unconverged_acc, n_rej_abort, n_stall_acc
     real(DP), parameter :: ctrl_safety = 0.9_DP       !>Aim slightly below dM_target
@@ -692,8 +727,8 @@
       H_current = gb_problem%H_start
       dH_initial = gb_problem%dH_initial
       dH = dH_initial
-      allocate(m_before(3*ntot), m_accepted(3*ntot), m_trial(3*ntot))
-      m_accepted = gb_problem%m0
+      allocate(m_accepted(3*ntot))
+m_accepted = gb_problem%m0
       call setMetricWeights( ntot )
       gb_abort_dM = 0.0_DP
 
@@ -716,10 +751,8 @@
       m_accepted = M_out(:,nt,1)
       gb_problem%m0 = m_accepted
       call predictorRecord( H_current, m_accepted, gb_solution%min_status(i_acc), ntot )
-      gb_solution%M_out(:,:,i_acc,1) =  transpose( M_out(1:ntot,:,1) )
-      gb_solution%M_out(:,:,i_acc,2) =  transpose( M_out((ntot+1):2*ntot,:,1) )
-      gb_solution%M_out(:,:,i_acc,3) =  transpose( M_out((2*ntot+1):3*ntot,:,1)  )
-      call StoreHeffComponents ( gb_problem, gb_solution )
+      call storeFieldState( M_out(:,:,1), ntot, nt, i_acc )
+      call StoreHeffComponents ( gb_problem, gb_solution, M_out(:,:,1) )
 
       n_reject = 0
       n_reject_total = 0
@@ -764,9 +797,8 @@
           dH_T = mu0 * dH
           dH_step_T = mu0 * dH_step
 
-          m_before = m_accepted
-          gb_problem%m0 = m_before
-          !Secant predictor from the accepted history (a rejected trial leaves the history alone,
+          gb_problem%m0 = m_accepted
+!Secant predictor from the accepted history (a rejected trial leaves the history alone,
           !so the retry with a smaller dH gets a proportionally smaller extrapolation)
           call predictorStart( H_trial, gb_problem%m0, ntot )
           gb_solution%HextInd = i_trial
@@ -788,20 +820,19 @@
           if (gb_problem%solver .eq. MicroMagSolverMinimizer .and. gb_problem%dM_abort > 0.0_DP .and. &
               dH > gb_problem%dH_min) then
               gb_abort_dM = gb_problem%dM_abort * gb_problem%dM_reject
-              gb_abort_ref = weightedMeanMagnetisation(m_before, ntot)
-          else
+              gb_abort_ref = weightedMeanMagnetisation(m_accepted, ntot)
+else
               gb_abort_dM = 0.0_DP
           endif
 
           call relaxAtField( fct, fct_thermal, cb_fct, M_out(:,:,1), ntot, nt, i_trial )
           gb_abort_dM = 0.0_DP
 
-          m_trial = M_out(:,nt,1)
-          dM = adaptiveStepMetric(m_before, m_trial, ntot)
+          dM = adaptiveStepMetric(m_accepted, M_out(:,nt,1), ntot)
 
-          m_parallel_before = meanMagnetisationAlongField(m_before, ntot, H_dir)
-          m_parallel_trial = meanMagnetisationAlongField(m_trial, ntot, H_dir)
-          sign_change = m_parallel_before * m_parallel_trial < 0.0_DP
+          m_parallel_before = meanMagnetisationAlongField(m_accepted, ntot, H_dir)
+          m_parallel_trial = meanMagnetisationAlongField(M_out(:,nt,1), ntot, H_dir)
+sign_change = m_parallel_before * m_parallel_trial < 0.0_DP
           short_circuit = (gb_solution%min_status(i_trial) == 3)
           trial_converged = (gb_solution%min_status(i_trial) /= 2 .and. gb_solution%min_status(i_trial) /= -2 &
                              .and. .not. short_circuit)
@@ -853,8 +884,8 @@
           endif
 
           if (reject_step) then
-              gb_problem%m0 = m_before
-              n_reject = n_reject + 1
+              gb_problem%m0 = m_accepted
+n_reject = n_reject + 1
               n_reject_total = n_reject_total + 1
               if (n_reject_total > n_reject_max) then
                   call displayGUIMessage('Adaptive hysteresis stopped after too many rejected field steps')
@@ -877,18 +908,16 @@
           i_acc = i_trial
           n_reject = 0
           H_current = H_trial
-          m_accepted = m_trial
+          m_accepted = M_out(:,nt,1)
           gb_problem%m0 = m_accepted
-          call predictorRecord( H_current, m_accepted, gb_solution%min_status(i_trial), ntot )
+call predictorRecord( H_current, m_accepted, gb_solution%min_status(i_trial), ntot )
           gb_solution%HextInd = i_acc
           gb_problem%Hext(i_acc,1) = 0.0_DP
           gb_problem%Hext(i_acc,2:4) = H_current
 
-          gb_solution%M_out(:,:,i_acc,1) =  transpose( M_out(1:ntot,:,1) )
-          gb_solution%M_out(:,:,i_acc,2) =  transpose( M_out((ntot+1):2*ntot,:,1) )
-          gb_solution%M_out(:,:,i_acc,3) =  transpose( M_out((2*ntot+1):3*ntot,:,1)  )
+          call storeFieldState( M_out(:,:,1), ntot, nt, i_acc )
 
-          call StoreHeffComponents ( gb_problem, gb_solution )
+          call StoreHeffComponents ( gb_problem, gb_solution, M_out(:,:,1) )
 
           H_remaining = gb_problem%H_end - H_current
           reached_end = sqrt(sum(H_remaining**2)) <= max(1.0e-10_DP * H_distance, 1.0e-9_DP)
@@ -980,8 +1009,8 @@
       if (.not. reached_end) then
           call displayGUIMessage('Adaptive hysteresis reached maxHextSteps before H_end')
       endif
-      deallocate(m_before, m_accepted, m_trial)
-    end subroutine SolveAdaptiveHextLoop
+      deallocate(m_accepted)
+end subroutine SolveAdaptiveHextLoop
 
     !>-----------------------------------------
     !> @author Rasmus Bjoerk, rabj@dtu.dk, DTU, 2026
@@ -1144,7 +1173,11 @@
 
         !--------------- effective field at m: fills gb_solution%Mx.. and HeffX/Y/Z ------------------
         call computeHeff( t, m )
-        !-------------------------------------------------------------
+        if ( .not. allocated(crossX) ) then
+            allocate( crossX(ntot), crossY(ntot), crossZ(ntot) )
+            allocate( HeffX2(ntot), HeffY2(ntot), HeffZ2(ntot) )
+        endif
+!-------------------------------------------------------------
         !--------------- precession m x Heff, damping m x (m x Heff), dm/dt -------------
         call llRhs( gb_solution%Mx, gb_solution%My, gb_solution%Mz, HeffX, HeffY, HeffZ, gb_problem%gamma, &
                     alpha( t, gb_problem ), crossX, crossY, crossZ, HeffX2, HeffY2, HeffZ2, dmdt )
@@ -1153,17 +1186,57 @@
     end subroutine dmdt_fct
 
     !>-----------------------------------------
-    !> Allocates the module work arrays for the effective field and the cross products once per solve.
-    !> They are deallocated at the end of SolveLandauLifshitzEquation.
+    !> Allocates what a field evaluation needs when it does not sum the field terms straight into
+    !> the caller's array (see computeHeff): the module array of the effective field, and the
+    !> arrays of the applied, the anisotropy and the thermal field in the solution, zeroed. A
+    !> minimizer run that only takes the single pass never has them. The module array is
+    !> deallocated at the end of SolveLandauLifshitzEquation.
     !>-----------------------------------------
     subroutine ensureWorkArrays( ntot )
         integer,intent(in) :: ntot
-        if ( .not. allocated(crossX) ) then
-            allocate( crossX(ntot), crossY(ntot), crossZ(ntot) )
-            allocate( HeffX(ntot), HeffY(ntot), HeffZ(ntot) )
-            allocate( HeffX2(ntot), HeffY2(ntot), HeffZ2(ntot) )
-        endif
+        if ( .not. allocated(HeffX) ) allocate( HeffX(ntot), HeffY(ntot), HeffZ(ntot) )
+        call ensureFieldArrays( gb_solution, ntot )
     end subroutine ensureWorkArrays
+
+    !>-----------------------------------------
+    !> Allocates and zeroes the arrays of the applied, the anisotropy and the thermal field of the
+    !> solution, each where it is not allocated yet.
+    !>-----------------------------------------
+    subroutine ensureFieldArrays( solution, ntot )
+        type(MicroMagSolution),intent(inout) :: solution
+        integer,intent(in) :: ntot
+        if ( .not. allocated(solution%HhX) ) then
+            allocate( solution%HhX(ntot), solution%HhY(ntot), solution%HhZ(ntot) )
+            solution%HhX(:) = 0.
+            solution%HhY(:) = 0.
+            solution%HhZ(:) = 0.
+            gb_hext_filled_valid = .false.
+        endif
+        if ( .not. allocated(solution%HkX) ) then
+            allocate( solution%HkX(ntot), solution%HkY(ntot), solution%HkZ(ntot) )
+            solution%HkX(:) = 0.
+            solution%HkY(:) = 0.
+            solution%HkZ(:) = 0.
+        endif
+        if ( .not. allocated(solution%HtX) ) then
+            allocate( solution%HtX(ntot), solution%HtY(ntot), solution%HtZ(ntot) )
+            solution%HtX(:) = 0.
+            solution%HtY(:) = 0.
+            solution%HtZ(:) = 0.
+        endif
+    end subroutine ensureFieldArrays
+
+    !>-----------------------------------------
+    !> Whether a field evaluation for the minimizer can sum the field terms into the caller's array
+    !> in one pass (fieldSumAndEnergies): a field that is uniform and constant during the
+    !> relaxation, no anisotropy or the uniaxial one, and no thermal field or torque terms.
+    !>-----------------------------------------
+    logical function singlePassField()
+        if ( gb_aniso_kind .lt. 0 ) call findAnisotropyKind( gb_problem )
+        singlePassField = gb_problem%solver .eq. MicroMagSolverMinimizer .and. gb_aniso_kind .le. 1 &
+                .and. .not. gb_problem%includeThermal &
+                .and. .not. ( gb_problem%useSOT .or. gb_problem%useSTT .or. gb_problem%useSlonc )
+    end function singlePassField
 
     !>-----------------------------------------
     !> @author Rasmus Bjoerk, rabj@dtu.dk, DTU, 2026
@@ -1175,21 +1248,39 @@
     !> Every field evaluation in the code goes through here - the Landau-Lifshitz right-hand side, the
     !> energy minimizer and the post-processing of the returned fields - and n_feval_count counts the
     !> calls, which is what makes the cost of the two relaxation methods comparable.
-    !> @param[in] t the time, only used by the dynamic solver to interpolate the applied field
+    !> With H3 (the minimizer), the effective field is returned there in the layout of m. Where the
+    !> problem allows it (see the comment at fused below) the field terms are then summed straight
+    !> into H3 in one pass over the cells, which also evaluates the uniaxial anisotropy field and the
+    !> energy terms: the per-cell arrays are several times larger than the caches, so the cost of this
+    !> routine outside the demagnetization field is the number of passes over them. The applied field
+    !> and the anisotropy field arrays of the solution are not filled in that case, and neither is
+    !> HeffX/HeffY/HeffZ - they are not even allocated in a run that only comes this way; the
+    !> energies are kept for minimizerEnergy.
+!> @param[in] t the time, only used by the dynamic solver to interpolate the applied field
     !> @param[in] m the magnetization, size 3*ntot
+    !> @param[inout] H3 optional, the effective field, size 3*ntot
     !>-----------------------------------------
-    subroutine computeHeff( t, m )
+    subroutine computeHeff( t, m, H3 )
         real(DP),intent(in)              :: t
         real(DP),dimension(:),intent(in) :: m
+        real(DP),dimension(:),intent(inout),optional :: H3
 
         integer :: ntot
+        logical :: fused
         integer, save :: itimer = 0, itimer_wait = 0
         call trace%begin( "computeHeff", itimer=itimer, verbose=1 )
         !------------------------------------------
         ntot = gb_problem%grid%nx * gb_problem%grid%ny * gb_problem%grid%nz
 
-        call ensureWorkArrays( ntot )
         n_feval_count = n_feval_count + 1
+        if ( gb_aniso_kind .lt. 0 ) call findAnisotropyKind( gb_problem )
+
+        !The single pass covers what singlePassField says. Everything else takes the general route
+        !below and is copied into H3 at the end.
+        fused = .false.
+        if ( present(H3) ) fused = singlePassField()
+gb_E_fused_valid = .false.
+        if ( .not. fused ) call ensureWorkArrays( ntot )
 
         !------------- Update magnetisation (load from m)-------------
         !The loops over the cells here and in the callers are taskloops (see splitState)
@@ -1203,6 +1294,7 @@
         if ( gb_problem%useDMI .and. .not. gb_dmi_gpu ) call addDMIField( gb_problem, gb_solution )
         !$omp end task
         !-------------------------------------------------------------
+        if ( .not. fused ) then
         !-------------- add external field ---------------------------
         !$omp task untied default(shared)
         call updateExternalField( gb_problem, gb_solution, t )
@@ -1213,6 +1305,7 @@
         call updateAnisotropy(  gb_problem, gb_solution )
         !$omp end task
         !-------------------------------------------------------------
+        endif
         !-------------- add demagnetization field --------------------
                 ! NOTE - we don't run updateDemagfield as a task as this is the most expensive part
                 ! instead, we run this on the main thread and then.
@@ -1231,6 +1324,20 @@
         !$omp taskwait
         call trace%end( "dmdt_fct_taskwait", itimer=itimer_wait, verbose=1 )
         !--------------------------------------------------------------------------------------------------------------------
+        if ( fused ) then
+            !--------------- effective field into H3, anisotropy field and energies, in one pass -------------
+            if ( .not. allocated(gb_cellVol) ) then
+                allocate( gb_cellVol(ntot) )
+                call cellVolumes( gb_problem, gb_solution, gb_cellVol )
+            endif
+            call fieldSumAndEnergies( gb_aniso_kind .eq. 1, gb_problem%Hext(gb_solution%HextInd,2:4), gb_problem%Ms, gb_cellVol, &
+                    gb_problem%Kfact, gb_problem%u_ea, gb_solution%Mx, gb_solution%My, gb_solution%Mz, &
+                    gb_solution%HjX, gb_solution%HjY, gb_solution%HjZ, gb_solution%HmX, gb_solution%HmY, gb_solution%HmZ, &
+                    H3, gb_E_fused )
+            gb_E_fused_valid = .true.
+            call trace%end("computeHeff", itimer=itimer, verbose=1 )
+            return
+        endif
         !--------------- combine to get effective field, Heff -------------
         call sumFieldTerms( gb_solution%HhX, gb_solution%HjX, gb_solution%HmX, gb_solution%HkX, gb_solution%HtX, HeffX )
         call sumFieldTerms( gb_solution%HhY, gb_solution%HjY, gb_solution%HmY, gb_solution%HkY, gb_solution%HtY, HeffY )
@@ -1242,8 +1349,25 @@
         !nor the Slonczewski torque
         if ( gb_problem%useSlonc ) call addSloncField( t )
         !-------------------------------------------------------------
+        if ( present(H3) ) call joinState( HeffX, HeffY, HeffZ, H3 )
         call trace%end("computeHeff", itimer=itimer, verbose=1 )
     end subroutine computeHeff
+
+    !>-----------------------------------------
+    !> Sets gb_aniso_kind for the problem: the uniaxial K0, the general expansion or none, with the
+    !> same precedence as updateAnisotropy and computeEnergies had when each of them scanned K0 at
+    !> every call.
+    !>-----------------------------------------
+    subroutine findAnisotropyKind( problem )
+    type(MicroMagProblem),intent(in) :: problem
+    if ( any(problem%K0 .ne. 0) ) then
+        gb_aniso_kind = 1
+    else if ( allocated(problem%Kfact_arr) ) then
+        gb_aniso_kind = 2
+    else
+        gb_aniso_kind = 0
+    endif
+    end subroutine findAnisotropyKind
 
     !>-----------------------------------------
     !> @author Rasmus Bjoerk, rabj@dtu.dk, DTU, 2026
@@ -1355,10 +1479,11 @@
         endif
     endif
 
-    if ( any(problem%K0 .ne. 0) ) then
+    if ( gb_aniso_kind .lt. 0 ) call findAnisotropyKind( problem )
+    if ( gb_aniso_kind .eq. 1 ) then
         !Uniaxial: K0 (1 - (u.m)^2) per unit volume
         E(4) = uniaxialEnergySum( gb_cellVol, problem%K0, problem%u_ea, solution%Mx, solution%My, solution%Mz )
-    else if ( allocated(problem%Kfact_arr) ) then
+    else if ( gb_aniso_kind .eq. 2 ) then
         !General expansion in the local crystal frame. Kfact_arr is K0_arr/(mu0 Ms) with the cubic K1, K2
         !folded in (see ComputeAnisotropyTerm3D), so w * Kfact_arr is the coefficient in J.
         allocate( mx(ntot), my(ntot), mz(ntot), e_an(ntot) )
@@ -1389,13 +1514,17 @@
     subroutine minimizerHeff( m, H )
     real(DP),dimension(:),intent(in) :: m
     real(DP),dimension(:),intent(out) :: H
-    call computeHeff( 0.0_DP, m )
-    call joinState( HeffX, HeffY, HeffZ, H )
+    call computeHeff( 0.0_DP, m, H )
     end subroutine minimizerHeff
 
     subroutine minimizerEnergy( E )
     real(DP),dimension(5),intent(out) :: E
-    call computeEnergies( gb_problem, gb_solution, E )
+    !The field evaluation has formed the energies already when it could (see computeHeff)
+    if ( gb_E_fused_valid ) then
+        E = gb_E_fused
+    else
+        call computeEnergies( gb_problem, gb_solution, E )
+    endif
     end subroutine minimizerEnergy
 
     !>-----------------------------------------
@@ -1415,6 +1544,9 @@
 
     if ( .not. allocated(gb_exch_diag) ) then
         allocate( gb_exch_diag(ntot) )
+        !releaseHostExchange reads the diagonal before it lets go of the operator, so this only
+        !rebuilds it when the minimizer is entered in a run that was set up for another solver
+        call restoreHostExchange()
         call exchangeDiagonal( gb_problem%A_exch, gb_exch_diag, ok )
         if ( .not. ok ) then
             gb_exch_diag = 0.0_DP
@@ -1516,7 +1648,6 @@
 
     type(MinimizerSettings) :: settings
     type(MinimizerResult) :: result
-    real(DP),dimension(:),allocatable :: m
     real(DP) :: Ms_max
     integer :: j
     character*(256) :: prog_str
@@ -1545,7 +1676,8 @@
         settings%weights = gb_problem%Ms * gb_cellVol
         !The soft mode changes little between neighbouring fields, so the eigenvector of the
         !previous field is the Lanczos start vector (a random one otherwise)
-        if ( allocated(pred_u) ) settings%eig_start = pred_u
+        !It is handed over in the result, where the minimizer works on it in place
+        if ( allocated(pred_u) ) call move_alloc( pred_u, result%eig_vec )
     endif
     settings%H_scale = Ms_max
     settings%E_scale = 0.5_DP * mu0 * Ms_max**2 * sum( gb_cellVol )
@@ -1560,17 +1692,17 @@
         settings%abort_w = gb_metric_w
     endif
 
-    allocate( m(3*ntot) )
-    call MagTense_Minimize( minimizerHeff, minimizerEnergy, gb_problem%m0, m, ntot, settings, result, cb_fct, &
+    !The minimizer works in the last column of the buffer, where the final state belongs
+    call MagTense_Minimize( minimizerHeff, minimizerEnergy, gb_problem%m0, M_out_i(:,nt), ntot, settings, result, cb_fct, &
             fct, fct_thermal, gb_problem%t, gb_problem%tol, gb_problem%thres_value, gb_problem%useCVODE, &
             gb_problem%t_conv, gb_problem%conv_tol, gb_problem%setTimeDisplay )
 
     !Output in the layout of the ODE driver
-    M_out_i(:,1) = gb_problem%m0
-    do j = 2, nt
-        M_out_i(:,j) = m
+    if ( nt .gt. 1 ) M_out_i(:,1) = gb_problem%m0
+    do j = 2, nt-1
+        M_out_i(:,j) = M_out_i(:,nt)
     end do
-    gb_solution%t_out = gb_problem%t
+gb_solution%t_out = gb_problem%t
 
     gb_solution%min_iter(i_field) = gb_solution%min_iter(i_field) + result%n_iter
     gb_solution%min_torque(i_field) = result%torque
@@ -1580,10 +1712,9 @@
     !stuck within the stall band (status 4) is a usable equilibrium and warm-starts the next field.
     if ( gb_problem%min_saddle_check .eq. 2 ) then
         gb_solution%min_eig(i_field) = result%eig_min
-        if ( ( result%status .le. 1 .or. result%status .eq. 4 ) .and. allocated(result%eig_vec) ) then
-            pred_u = result%eig_vec
-        else if ( result%status .ne. 3 .and. allocated(pred_u) ) then
-            deallocate( pred_u )
+        !(result%eig_vec is the vector handed over above unless a check has replaced it)
+        if ( ( result%status .le. 1 .or. result%status .eq. 3 .or. result%status .eq. 4 ) .and. allocated(result%eig_vec) ) then
+            call move_alloc( result%eig_vec, pred_u )
         endif
     endif
     if ( result%status .le. 1 .or. result%status .eq. 4 ) then
@@ -1601,9 +1732,8 @@
         call displayGUIMessage( trim(prog_str) )
     endif
 
-    deallocate( m )
     call trace%end( "minimizeAtField", itimer=itimer, verbose=1 )
-    end subroutine minimizeAtField
+end subroutine minimizeAtField
 
     
     !>--------------------------
@@ -1638,15 +1768,39 @@
     !> @param[in] problem the specification of the problem
     !> @param[in] solution the solution structure where the fields are stored
     !---------------------------------------------------------------------------    
-    subroutine StoreHeffComponents ( problem, solution )
+    !>-----------------------------------------
+    !> Stores the states of the applied field just relaxed in gb_solution%M_out, as many of them
+    !> as gb_problem%saveM asks for. M_i (3*ntot, nt) is the solver's buffer for that field.
+    !>-----------------------------------------
+    subroutine storeFieldState( M_i, ntot, nt, i_field )
+    real(DP),dimension(:,:),intent(in) :: M_i
+    integer,intent(in) :: ntot, nt, i_field
+    integer :: c, i_slot
+
+    select case ( gb_problem%saveM )
+    case ( saveMFinal, saveMLast )
+        i_slot = merge( i_field, 1, gb_problem%saveM .eq. saveMFinal )
+        do c = 1, 3
+            gb_solution%M_out(1,:,i_slot,c) = M_i((c-1)*ntot+1:c*ntot,nt)
+        end do
+    case default
+        do c = 1, 3
+            gb_solution%M_out(:,:,i_field,c) = transpose( M_i((c-1)*ntot+1:c*ntot,:) )
+        end do
+    end select
+    end subroutine storeFieldState
+
+    subroutine StoreHeffComponents ( problem, solution, M_i )
     type(MicroMagProblem),intent(in) :: problem
     type(MicroMagSolution),intent(inout) :: solution
-    integer :: i,j,nt,ntot,j_start
-    real(DP),dimension(:),allocatable :: m
+    real(DP),dimension(:,:),intent(in) :: M_i           !> The solver's buffer (3*ntot, nt) with the states of the field just relaxed
+    integer :: i,j,nt,ntot,j_start,c
+    real(DP),dimension(:),allocatable :: h3
     real(DP),dimension(5) :: E4
+    logical :: onePass
     integer, save :: itimer = 0
 
-    !This routine fills the returned energies E_out and, when asked for, the H_exc/H_ext/H_dem/H_ani
+    !This routine fills the returned energies E_outand, when asked for, the H_exc/H_ext/H_dem/H_ani
     !arrays. Note that this is NOT the field update the solver runs on - that is computeHeff, which the
     !integrator calls through dmdt_fct at every right-hand-side evaluation. This routine runs after the
     !relaxation has returned and recomputes the field terms at the output times from the stored
@@ -1658,23 +1812,39 @@
 
     i = gb_solution%HextInd
     nt = size( gb_problem%t )
-    ntot = size( gb_solution%M_out, 2 )
+    !The states are read from the solver's buffer, which holds the field just relaxed:
+    !gb_solution%M_out need not keep every output time (saveM)
+    ntot = size( M_i, 1 ) / 3
     if ( problem%useReturnHall .eq. useReturnHallTrue ) then
         j_start = 1
     else
         j_start = nt
     endif
-    allocate( m(3*ntot) )
+    !A minimizer run whose field evaluations take the single pass (see computeHeff) takes it here
+    !as well, with a field array that lives for this call: the general route would allocate the
+    !arrays of the applied, the anisotropy and the thermal field and the module array of the
+    !effective field, 12 arrays of the size of the mesh, for this one evaluation per applied field.
+    !The fields are returned from the general route, and so is the DMI energy on its own.
+    onePass = singlePassField() .and. problem%useReturnHall .ne. useReturnHallTrue .and. .not. problem%useDMI
+    if ( onePass ) allocate( h3(3*ntot) )
 
     do j=j_start,nt
         !Calculate the effective field for the values where the magnetization is known
-        m(1:ntot)          = gb_solution%M_out(j,:,i,1)
-        m(ntot+1:2*ntot)   = gb_solution%M_out(j,:,i,2)
-        m(2*ntot+1:3*ntot) = gb_solution%M_out(j,:,i,3)
-        call computeHeff( gb_solution%t_out(j), m )
-
-        call computeEnergies( gb_problem, gb_solution, E4, splitDMI=.true. )
+        if ( onePass ) then
+            call computeHeff( gb_solution%t_out(j), M_i(:,j), h3 )
+            E4 = gb_E_fused
+        else
+            call computeHeff( gb_solution%t_out(j), M_i(:,j) )
+            call computeEnergies( gb_problem, gb_solution, E4, splitDMI=.true. )
+        endif
         gb_solution%E_out(j,i,:) = E4
+
+        !The volume-averaged magnetization of the final state (computeEnergies filled gb_cellVol)
+        if ( j .eq. nt ) then
+            do c = 1, 3
+                gb_solution%M_avg(i,c) = sum( gb_problem%Ms * gb_cellVol * M_i((c-1)*ntot+1:c*ntot,j) ) / sum( gb_cellVol )
+end do
+        endif
 
         if (gb_problem%useReturnHall .eq. useReturnHallTrue) then
 !Store the components of the effective field
@@ -1695,10 +1865,10 @@
             gb_solution%H_ani(j,:,i,3) = gb_solution%HkZ
         endif
     end do
-    deallocate( m )
+    if ( allocated(h3) ) deallocate( h3 )
 
     call trace%end( "StoreHeffComponents", itimer=itimer, verbose=1 )
-    end subroutine StoreHeffComponents
+end subroutine StoreHeffComponents
 
     
     
@@ -1728,42 +1898,28 @@
         solution%My(:) = 0.
         solution%Mz(:) = 0.
         
-        !Magnetization in single variables
-        allocate( solution%Mx_s(ntot), solution%My_s(ntot), solution%Mz_s(ntot) )
-        solution%Mx_s(:) = 0.
-        solution%My_s(:) = 0.
-        solution%Mz_s(:) = 0.
-        
-        !Exchange effective field
+        !The magnetization in single precision is allocated by updateDemagfield, which is the
+        !only one to read it; the arrays of the applied, the anisotropy and the thermal field by
+        !the first field evaluation that needs them (ensureFieldArrays). A solution that is
+        !reused must not carry them over from a mesh of another size.
+        if ( allocated(solution%Mx_s) ) deallocate( solution%Mx_s, solution%My_s, solution%Mz_s )
+        if ( allocated(solution%HhX) ) deallocate( solution%HhX, solution%HhY, solution%HhZ )
+        if ( allocated(solution%HkX) ) deallocate( solution%HkX, solution%HkY, solution%HkZ )
+        if ( allocated(solution%HtX) ) deallocate( solution%HtX, solution%HtY, solution%HtZ )
+        gb_hext_filled_valid = .false.
+
+!Exchange effective field
         allocate( solution%HjX(ntot), solution%HjY(ntot), solution%HjZ(ntot) )
         solution%HjX(:) = 0.
         solution%HjY(:) = 0.
         solution%HjZ(:) = 0.
         
-        !External effective field
-        allocate( solution%HhX(ntot), solution%HhY(ntot), solution%HhZ(ntot) )
-        solution%HhX(:) = 0.
-        solution%HhY(:) = 0.
-        solution%HhZ(:) = 0.
-        
-        !Anisotropy
-        allocate( solution%HkX(ntot), solution%HkY(ntot), solution%HkZ(ntot) )
-        solution%HkX(:) = 0.
-        solution%HkY(:) = 0.
-        solution%HkZ(:) = 0.
-        
-        !Demag field
+!Demag field
         allocate( solution%HmX(ntot), solution%HmY(ntot), solution%HmZ(ntot) )
         solution%HmX(:) = 0.
         solution%HmY(:) = 0.
         solution%HmZ(:) = 0.
 
-        !Thermal field
-        allocate( solution%HtX(ntot), solution%HtY(ntot), solution%HtZ(ntot) )
-        solution%HtX(:) = 0.
-        solution%HtY(:) = 0.
-        solution%HtZ(:) = 0.
-        
         if ( ( problem%demag_approximation .eq. DemagApproximationFFTThreshold ) .or. ( problem%demag_approximation .eq. DemagApproximationFFTThresholdFraction ) ) then
             !allocate the Fourier Transform of the magnetization
             allocate( solution%Mx_FT(ntot), solution%My_FT(ntot), solution%Mz_FT(ntot) )
@@ -1816,6 +1972,7 @@
         call cudaExchangeDestroy()
         gb_exch_gpu = .false.
         gb_dmi_gpu = .false.
+        call restoreHostExchange()
     endif
 #endif
 
@@ -2343,25 +2500,89 @@
     deallocate( part )
     end function uniaxialEnergySum
 
-    !> Uniaxial anisotropy field H_k = 2 Kfact A m, A the symmetric 3x3 matrix u u^T of every cell
-    subroutine uniaxialAnisotropyField( Kf, Axx, Axy, Axz, Ayy, Ayz, Azz, mx, my, mz, hx, hy, hz )
-    real(DP),dimension(:),intent(in) :: Kf, Axx, Axy, Axz, Ayy, Ayz, Azz, mx, my, mz
+    !> Uniaxial anisotropy field H_k = 2 Kfact (u . m) u with the easy axis u (n,3) of every cell.
+    !> This is 2 Kfact A m with A = u u^T; the six products of A used to be stored per cell and read
+    !> here, which was more to read than the three components of u they are made of.
+    subroutine uniaxialAnisotropyField( Kf, u, mx, my, mz, hx, hy, hz )
+    real(DP),dimension(:),intent(in) :: Kf, mx, my, mz
+    real(DP),dimension(:,:),intent(in) :: u
     real(DP),dimension(:),intent(inout) :: hx, hy, hz
     integer :: i, n, c, lo, hi
+    real(DP) :: a
     n = size(mx)
     do c = 1, cellBlocks(n)
         lo = (c-1) * par_grain + 1
         hi = min( c * par_grain, n )
-        !$omp task default(shared) firstprivate(lo, hi) private(i)
+        !$omp task default(shared) firstprivate(lo, hi) private(i, a)
         do i = lo, hi
-            hx(i) = 2. * Kf(i) * ( Axx(i) * mx(i) + Axy(i) * my(i) + Axz(i) * mz(i) )
-            hy(i) = 2. * Kf(i) * ( Axy(i) * mx(i) + Ayy(i) * my(i) + Ayz(i) * mz(i) )
-            hz(i) = 2. * Kf(i) * ( Axz(i) * mx(i) + Ayz(i) * my(i) + Azz(i) * mz(i) )
+            a = 2.0_DP * Kf(i) * ( u(i,1) * mx(i) + u(i,2) * my(i) + u(i,3) * mz(i) )
+            hx(i) = a * u(i,1)
+            hy(i) = a * u(i,2)
+            hz(i) = a * u(i,3)
         end do
         !$omp end task
     end do
     !$omp taskwait
     end subroutine uniaxialAnisotropyField
+
+    !> The effective field of the minimizer in one pass over the cells, H = H_ext + H_exc + H_dem + H_ani
+    !> in the (3n) layout, for the uniform applied field hext and, with uniaxial set, the uniaxial
+    !> anisotropy field 2 Kf (u . m) u, which is evaluated here instead of being stored first. The
+    !> same pass forms the energy terms of computeEnergies (in J, see there) from the values it has
+    !> in hand; the anisotropy energy V K0 (1 - (u.m)^2) is written as w Kf (1 - (u.m)^2) with the
+    !> weight w = mu0 Ms V of the other terms, K0 being mu0 Ms Kf.
+    subroutine fieldSumAndEnergies( uniaxial, hext, Ms, V, Kf, u, mx, my, mz, hjx, hjy, hjz, hmx, hmy, hmz, H, E )
+    logical,intent(in) :: uniaxial
+    real(DP),dimension(3),intent(in) :: hext
+    real(DP),dimension(:),intent(in) :: Ms, V, Kf, mx, my, mz, hjx, hjy, hjz
+    real(DP),dimension(:,:),intent(in) :: u
+    real(SP),dimension(:),intent(in) :: hmx, hmy, hmz
+    real(DP),dimension(:),intent(inout) :: H
+    real(DP),dimension(5),intent(out) :: E
+    real(DP),dimension(:,:),allocatable :: part
+    integer :: i, n, c, lo, hi
+    real(DP) :: w, um, a, dx, dy, dz, kx, ky, kz
+
+    n = size(mx)
+    allocate( part(4,cellBlocks(n)) )
+    do c = 1, cellBlocks(n)
+        lo = (c-1) * par_grain + 1
+        hi = min( c * par_grain, n )
+        !$omp task default(shared) firstprivate(c, lo, hi) private(i, w, um, a, dx, dy, dz, kx, ky, kz)
+        part(:,c) = 0.0_DP
+        kx = 0.0_DP
+        ky = 0.0_DP
+        kz = 0.0_DP
+        do i = lo, hi
+            w = mu0 * Ms(i) * V(i)
+            dx = real( hmx(i), DP )
+            dy = real( hmy(i), DP )
+            dz = real( hmz(i), DP )
+            if ( uniaxial ) then
+                um = u(i,1) * mx(i) + u(i,2) * my(i) + u(i,3) * mz(i)
+                a = 2.0_DP * Kf(i) * um
+                kx = a * u(i,1)
+                ky = a * u(i,2)
+                kz = a * u(i,3)
+                part(4,c) = part(4,c) + w * Kf(i) * ( 1.0_DP - um**2 )
+            endif
+            H(i)     = hext(1) + hjx(i) + dx + kx
+            H(n+i)   = hext(2) + hjy(i) + dy + ky
+            H(2*n+i) = hext(3) + hjz(i) + dz + kz
+            part(1,c) = part(1,c) + w * ( mx(i) * hjx(i) + my(i) * hjy(i) + mz(i) * hjz(i) )
+            part(2,c) = part(2,c) + w * ( mx(i) * hext(1) + my(i) * hext(2) + mz(i) * hext(3) )
+            part(3,c) = part(3,c) + w * ( mx(i) * dx + my(i) * dy + mz(i) * dz )
+        end do
+        !$omp end task
+    end do
+    !$omp taskwait
+    E(1) = -0.5_DP * sum( part(1,:) )
+    E(2) = -sum( part(2,:) )
+    E(3) = -0.5_DP * sum( part(3,:) )
+    E(4) = sum( part(4,:) )
+    E(5) = 0.0_DP
+    deallocate( part )
+    end subroutine fieldSumAndEnergies
 
     !> General anisotropy field from the expansion in the local crystal frame (see updateAnisotropy):
     !> m is rotated into the frame of cell i, the field evaluated there and rotated back
@@ -2406,6 +2627,217 @@
 
     !>-----------------------------------------
     !> @brief
+    !> Releases the host copy of the exchange operator (the MKL matrix) once the operator is on
+    !> the GPU, on a uniform grid whose operator the solver built itself. Nothing on the host
+    !> reads it during a run: the field comes from the GPU, and the diagonal that the minimizer's
+    !> preconditioner needs is read here first. Should the GPU fail later, or the diagonal be
+    !> asked for after all, restoreHostExchange builds the operator again. The copy of the
+    !> matrix that is returned to the caller (solution%gridinfo%Exch_mat_*) is not touched.
+    !> MAGTENSE_EXCHANGE_KEEP_HOST=1 keeps the host operator.
+    !> @param[inout] problem, the struct containing the current problem
+    !> @param[in] solution, the solution struct, with the returned copy of the matrix
+    !>-----------------------------------------
+    subroutine releaseHostExchange( problem, solution )
+    type(MicroMagProblem),intent(inout) :: problem
+    type(MicroMagSolution),intent(in) :: solution
+    character(len=8) :: env
+    integer :: envLen, envStat, stat
+    logical :: ok
+
+    gb_exch_host_released = .false.
+    if ( allocated(gb_exch_diag) ) deallocate( gb_exch_diag )
+    if ( .not. gb_exch_gpu ) return
+    if ( problem%grid%gridType .ne. gridTypeUniform .or. .not. problem%useExchange ) return
+    if ( problem%passExch .eq. passExchTrue .or. .not. allocated(solution%gridinfo%Exch_mat_r) ) return
+    call get_environment_variable( 'MAGTENSE_EXCHANGE_KEEP_HOST', env, length=envLen, status=envStat )
+    if ( envStat .eq. 0 .and. envLen .gt. 0 ) then
+        if ( env(1:1) .eq. '1' ) return
+    endif
+
+    if ( problem%solver .eq. MicroMagSolverMinimizer ) then
+        allocate( gb_exch_diag(size(problem%Jfact)) )
+        call exchangeDiagonal( problem%A_exch, gb_exch_diag, ok )
+        if ( .not. ok ) then
+            !Leave it to minimizerPrecond, with the operator still on the host
+            deallocate( gb_exch_diag )
+            return
+        endif
+    endif
+    stat = mkl_sparse_destroy( problem%A_exch )
+    gb_exch_host_released = .true.
+    end subroutine releaseHostExchange
+
+    !>-----------------------------------------
+    !> @brief
+    !> Puts the exchange operator of a uniform grid on the GPU without building it on the host.
+    !> The rows are produced one plane of the grid at a time (ExchangeRowsUniformPlane) and the
+    !> GPU code keeps each distinct row once, as it does for the operator in CSR form. The CSR
+    !> operator is about 84 bytes per cell, is copied twice more on the way to the GPU, and its
+    !> 32-bit entry count limits the grid to 674^3 cells; here nothing of that size exists.
+    !> The diagonal for the minimizer's preconditioner comes out of the same pass, and the state
+    !> afterwards is that of an operator uploaded and released (releaseHostExchange), so a GPU
+    !> failure later rebuilds the host operator as before.
+    !> Not taken, with done false and nothing changed, when the exchange field is not to run on
+    !> the GPU, the grid is not uniform, the operator is passed in or wanted back by the caller,
+    !> there is a DMI term, or MAGTENSE_EXCHANGE_DIRECT=0 or MAGTENSE_EXCHANGE_KEEP_HOST=1 is set.
+    !> @param[inout] problem the problem, with Jfact set
+    !> @param[inout] solution the solution
+    !> @param[out] done whether the operator is on the GPU
+    !>-----------------------------------------
+    subroutine initExchangeGpuDirect( problem, solution, done )
+    use ExchangeUniform, only : ExchangeRowsUniformPlane
+    type(MicroMagProblem),intent(inout) :: problem
+    type(MicroMagSolution),intent(inout) :: solution
+    logical,intent(out) :: done
+#if USE_CUDA
+    integer,parameter :: stride = 7
+    integer :: nx, ny, nz, ntot, nplane, k, first, status, envLen, envStat
+    integer,dimension(:),allocatable :: len
+    integer,dimension(:,:),allocatable :: off
+    real(DP),dimension(:,:),allocatable :: val
+    real(DP),dimension(:),allocatable :: scale, diag
+    real(DP) :: entries
+    character(len=8) :: env
+    character(len=100) :: prog_str
+#endif
+
+    done = .false.
+#if USE_CUDA
+    if ( problem%useCuda .ne. useCudaTrue ) return
+    if ( problem%grid%gridType .ne. gridTypeUniform ) return
+    if ( problem%passExch .eq. passExchTrue .or. problem%returnExchMat ) return
+    if ( .not. allocated(problem%A0_map) .or. .not. any( problem%A0 .gt. 0.0_DP ) ) return
+    if ( allocated(problem%dmi_D) ) then
+        if ( any( problem%dmi_D .ne. 0.0_DP ) ) return
+    endif
+    if ( allocated(problem%dmi_D_bulk) ) then
+        if ( any( problem%dmi_D_bulk .ne. 0.0_DP ) ) return
+    endif
+    nx = problem%grid%nx
+    ny = problem%grid%ny
+    nz = problem%grid%nz
+    !A single cell has no exchange, and two cells along a periodic direction are refused: both
+    !are left to the ordinary builder and its messages
+    if ( max( nx, ny, nz ) .le. 1 ) return
+    if ( ( problem%macrogrid%exchPBC(1) .and. nx .eq. 2 ) .or. ( problem%macrogrid%exchPBC(2) .and. ny .eq. 2 ) &
+         .or. ( problem%macrogrid%exchPBC(3) .and. nz .eq. 2 ) ) return
+    call get_environment_variable( 'MAGTENSE_EXCHANGE_DIRECT', env, length=envLen, status=envStat )
+    if ( envStat .eq. 0 .and. envLen .gt. 0 ) then
+        if ( env(1:1) .eq. '0' ) return
+    endif
+    call get_environment_variable( 'MAGTENSE_EXCHANGE_KEEP_HOST', env, length=envLen, status=envStat )
+    if ( envStat .eq. 0 .and. envLen .gt. 0 ) then
+        if ( env(1:1) .eq. '1' ) return
+    endif
+
+    ntot = nx * ny * nz
+    nplane = nx * ny
+    call cudaExchangeDictBegin( ntot, stride, status )
+    if ( status .ne. 0 ) return
+
+    allocate( len(nplane), off(stride,nplane), val(stride,nplane), scale(nplane), diag(nplane) )
+    if ( allocated(gb_exch_diag) ) deallocate( gb_exch_diag )
+    if ( problem%solver .eq. MicroMagSolverMinimizer ) allocate( gb_exch_diag(ntot) )
+    do k = 1, nz
+        first = ( k - 1 ) * nplane
+        scale = 2.0_DP * problem%Jfact(first+1:first+nplane)
+        call ExchangeRowsUniformPlane( problem, problem%grid, k, scale, len, off, val, diag )
+        if ( allocated(gb_exch_diag) ) gb_exch_diag(first+1:first+nplane) = diag
+        call cudaExchangeDictRows( first, nplane, len, off, val, status )
+        if ( status .ne. 0 ) exit
+    enddo
+    deallocate( len, off, val, scale, diag )
+    if ( status .eq. 0 ) call cudaExchangeDictFinish( status, entries )
+    if ( status .ne. 0 ) then
+        !Too many distinct rows, or no room on the GPU: the ordinary way decides what happens
+        if ( allocated(gb_exch_diag) ) deallocate( gb_exch_diag )
+        return
+    endif
+
+    problem%useDMI = .false.
+    gb_exch_gpu = .true.
+    gb_dmi_gpu = .false.
+    gb_exch_host_released = .true.
+    done = .true.
+    select case ( count( [ nx, ny, nz ] .gt. 1 ) )
+    case ( 3 )
+        call displayGUIMessage( 'Exchange in x,y,z' )
+    case default
+        call displayGUIMessage( 'Exchange along the directions with more than one cell' )
+    end select
+    write(prog_str,'(A,ES10.3,A,F6.2,A)') 'Exchange field on the GPU (', entries, ' non-zeros, ', &
+        entries / real(ntot,DP), ' per row)'
+    call displayGUIMessage( trim(prog_str) )
+    write(prog_str,'(A,I0,A)') 'Exchange operator built as ', cudaExchangePatterns(), ' distinct rows, without the matrix'
+    call displayGUIMessage( trim(prog_str) )
+#endif
+    end subroutine initExchangeGpuDirect
+
+    !>-----------------------------------------
+    !> @brief
+    !> Maps the exchange constant, and the phases when the problem has them, onto the uniform grid
+    !> for the builders of the exchange operator (problem%A0_map and problem%phase_map).
+    !>-----------------------------------------
+    subroutine buildExchangeMaps( problem )
+    type(MicroMagProblem),intent(inout) :: problem
+    integer :: i, j, k, ind
+
+    if ( allocated(problem%A0_map) ) deallocate( problem%A0_map )
+    if ( allocated(problem%phase_map) ) deallocate( problem%phase_map )
+    allocate( problem%A0_map(problem%grid%nx,problem%grid%ny,problem%grid%nz) )
+    if ( allocated(problem%phase_id) ) allocate( problem%phase_map(problem%grid%nx,problem%grid%ny,problem%grid%nz) )
+    do k = 1, problem%grid%nz
+        do j = 1, problem%grid%ny
+            do i = 1, problem%grid%nx
+                ind = i + (j-1) * problem%grid%nx + (k-1) * problem%grid%nx * problem%grid%ny
+                problem%A0_map(i,j,k) = problem%A0(ind)
+                if ( allocated(problem%phase_id) ) problem%phase_map(i,j,k) = problem%phase_id(ind)
+            end do
+        end do
+    end do
+    end subroutine buildExchangeMaps
+
+    !>-----------------------------------------
+    !> @brief
+    !> Builds the host exchange operator again after releaseHostExchange let go of it: when the
+!> GPU has failed and the field continues on the CPU, or when its diagonal is needed.
+    !>-----------------------------------------
+    subroutine restoreHostExchange()
+    use ExchangeUniform, only : ComputeExchangeTerm3D_Uniform
+
+    if ( .not. gb_exch_host_released ) return
+    !The builder stores the copy of the matrix for the caller again
+    if ( allocated(gb_solution%gridinfo%Exch_mat_r) ) then
+        deallocate( gb_solution%gridinfo%Exch_mat_r, gb_solution%gridinfo%Exch_mat_c, gb_solution%gridinfo%Exch_mat_v )
+    endif
+    !The maps of the exchange constant and the phases were released after the set-up
+    call buildExchangeMaps( gb_problem )
+    call ComputeExchangeTerm3D_Uniform( gb_problem%grid, gb_problem%A_exch, gb_problem, gb_solution )
+    if ( allocated(gb_problem%A0_map) ) deallocate( gb_problem%A0_map )
+    if ( allocated(gb_problem%phase_map) ) deallocate( gb_problem%phase_map )
+gb_exch_host_released = .false.
+    call dropReturnedExchange( gb_problem, gb_solution )
+    end subroutine restoreHostExchange
+
+    !>-----------------------------------------
+    !> @brief
+    !> Frees the copy of the exchange operator that is kept for the caller, when the caller
+    !> does not want it back (problem%returnExchMat false). The interfaces then return an empty
+    !> matrix. It is about 16 bytes per non-zero, i.e. 112 bytes per cell on a uniform grid.
+    !>-----------------------------------------
+    subroutine dropReturnedExchange( problem, solution )
+    type(MicroMagProblem),intent(in) :: problem
+    type(MicroMagSolution),intent(inout) :: solution
+
+    if ( problem%returnExchMat ) return
+    if ( allocated(solution%gridinfo%Exch_mat_r) ) deallocate( solution%gridinfo%Exch_mat_r )
+    if ( allocated(solution%gridinfo%Exch_mat_c) ) deallocate( solution%gridinfo%Exch_mat_c )
+    if ( allocated(solution%gridinfo%Exch_mat_v) ) deallocate( solution%gridinfo%Exch_mat_v )
+    solution%gridinfo%Exch_mat_ntot = 0
+    end subroutine dropReturnedExchange
+
+    !>-----------------------------------------
+    !> @brief
     !> Moves the exchange operator to the GPU in a CUDA run, so that updateExchangeTerms computes
     !> the exchange field there (in FP64, as on the CPU) instead of with three sequential MKL
     !> products. The CPU stays in use when MagTense is built without CUDA, when useCuda is off,
@@ -2441,6 +2873,10 @@
         write(prog_str,'(A,I0,A,F6.2,A)') 'Exchange field on the GPU (', nnz, ' non-zeros, ', &
             real(nnz,DP) / size(problem%Jfact), ' per row)'
         call displayGUIMessage( trim(prog_str) )
+        if ( cudaExchangePatterns() .gt. 0 ) then
+            write(prog_str,'(A,I0,A)') 'Exchange operator stored as ', cudaExchangePatterns(), ' distinct rows'
+            call displayGUIMessage( trim(prog_str) )
+        endif
     case ( 1 )
         call displayGUIMessage( 'Exchange field on the CPU (MAGTENSE_EXCHANGE_GPU=0)' )
     case default
@@ -2517,9 +2953,15 @@
     
     if ( problem%solver .eq. MicroMagSolverExplicit .or. problem%solver .eq. MicroMagSolverMinimizer ) then
          !Assume the field to be constant in time (we are finding the equilibrium solution at a given applied field)
-        solution%HhX = problem%Hext(solution%HextInd,2)
-        solution%HhY = problem%Hext(solution%HextInd,3)
-        solution%HhZ = problem%Hext(solution%HextInd,4)
+         !The three arrays hold one value each, so they are only written when that value changes
+         !(initializeSolution, which allocates them, clears the flag)
+        if ( .not. gb_hext_filled_valid .or. any( gb_hext_filled .ne. problem%Hext(solution%HextInd,2:4) ) ) then
+            solution%HhX = problem%Hext(solution%HextInd,2)
+            solution%HhY = problem%Hext(solution%HextInd,3)
+            solution%HhZ = problem%Hext(solution%HextInd,4)
+            gb_hext_filled = problem%Hext(solution%HextInd,2:4)
+            gb_hext_filled_valid = .true.
+        endif
 
     elseif ( problem%solver .eq. MicroMagSolverDynamic ) then
 
@@ -2531,6 +2973,7 @@
         solution%HhX = HextX
         solution%HhY = HextY
         solution%HhZ = HextZ
+        gb_hext_filled_valid = .false.
 
     endif
 
@@ -2592,10 +3035,11 @@
     
     !Both branches loop over blocks of cells as child tasks of the task computeHeff runs this in
     !(see splitState)
-    if (any(problem%K0 .ne. 0)) then
-        call uniaxialAnisotropyField( problem%Kfact, problem%Axx, problem%Axy, problem%Axz, problem%Ayy, problem%Ayz, &
-            problem%Azz, solution%Mx, solution%My, solution%Mz, solution%Hkx, solution%Hky, solution%Hkz )
-    else if ( allocated(problem%Kfact_arr) ) then
+    if ( gb_aniso_kind .lt. 0 ) call findAnisotropyKind( problem )
+    if ( gb_aniso_kind .eq. 1 ) then
+        call uniaxialAnisotropyField( problem%Kfact, problem%u_ea, solution%Mx, solution%My, solution%Mz, &
+            solution%Hkx, solution%Hky, solution%Hkz )
+    else if ( gb_aniso_kind .eq. 2 ) then
         !General expansion. Without any anisotropy Kfact_arr is not allocated and the field stays
         !at the zeros that initializeSolution put there.
         call trace%begin( "updateAnisotropy_calc", itimer=itimer2, verbose=2 )
@@ -2685,6 +3129,7 @@
     real,dimension(:),allocatable :: GaussianArray
 
     ntot = problem%grid%nx * problem%grid%ny * problem%grid%nz
+    call ensureFieldArrays( solution, ntot )
     allocate(GaussianArray(3*ntot))
     call GenerateGaussianArray(GaussianArray)
 
@@ -2777,8 +3222,9 @@ end subroutine updateDemagfieldDipFmm
     ntot = problem%grid%nx * problem%grid%ny * problem%grid%nz
     
     ! Convert the magnetization to single precision before the demag calculation
+    if ( .not. allocated(solution%Mx_s) ) allocate( solution%Mx_s(ntot), solution%My_s(ntot), solution%Mz_s(ntot) )
     solution%Mx_s = real(solution%Mx, SP)
-    solution%My_s = real(solution%My, SP)
+solution%My_s = real(solution%My, SP)
     solution%Mz_s = real(solution%Mz, SP)
 
     if ( ( problem%demag_approximation .eq. DemagApproximationThreshold ) .or. ( problem%demag_approximation .eq. DemagApproximationThresholdFraction ) ) then
@@ -2813,8 +3259,9 @@ end subroutine updateDemagfieldDipFmm
 #endif
         endif
     elseif ( problem%demag_approximation .eq. DemagApproximationConvolution ) then ! edit by Juliane, jbjbudtu.dk
-        !FFT convolution on the uniform grid (DemagConvolution). The dense path scales the tensor
-        !columns by Ms; here the magnetization of each cell, Ms*m, is passed instead
+        !FFT convolution on the uniform grid or the lattice of a voxelised prism grid
+        !(DemagConvolution). The dense path scales the tensor columns by Ms; here the magnetization
+        !of each cell, Ms*m, is passed instead
         convOnGpu = .false.
 #if USE_CUDA
         if ( gb_demag_gpu ) then
@@ -2826,8 +3273,7 @@ end subroutine updateDemagfieldDipFmm
                 call displayGUIMessage( 'Demag convolution on the GPU failed - continuing on the CPU' )
                 call cudaDemagConvDestroy()
                 gb_demag_gpu = .false.
-                call initDemagConvolution( gb_demagConv, (/ problem%grid%nx, problem%grid%ny, problem%grid%nz /), &
-                    (/ problem%grid%dx, problem%grid%dy, problem%grid%dz /) )
+                call initDemagConvPlan( problem, .true. )
             endif
         endif
 #endif
@@ -2997,21 +3443,50 @@ end subroutine updateDemagfieldDipFmm
     type(MicroMagProblem),intent(in) :: problem         !> Problem data structure
     type(MicroMagSolution),intent(inout) :: solution    !> Solution data structure
 
-    integer :: ntot
+    integer :: ntot, i, c, lo, hi, nblocks
     real(DP),dimension(3) :: Mavg                       !> Average magnetisation
+    real(DP),dimension(:,:),allocatable :: Mblock       !> Sum of the magnetisation over each block of cells
 
     ntot = problem%grid%nx * problem%grid%ny * problem%grid%nz
+    nblocks = cellBlocks(ntot)
+    allocate( Mblock(3,nblocks) )
 
     ! Get average magnetisation
     ! Average across micromagnetic cells, then multiply by the volume fraction of the cells so
     ! non-magnetic regions are included in the volume average. Assumes all cells have the same volume.
-    Mavg(1) = sum(solution%Mx)/ntot * problem%VfracOcc
-    Mavg(2) = sum(solution%My)/ntot * problem%VfracOcc
-    Mavg(3) = sum(solution%Mz)/ntot * problem%VfracOcc
+    ! Both passes over the cells run in blocks as tasks (see splitState); the task groups wait
+    ! for these blocks only, not for the tasks of the other field terms.
+    !$omp taskgroup
+    do c = 1, nblocks
+        lo = (c-1) * par_grain + 1
+        hi = min( c * par_grain, ntot )
+        !$omp task default(shared) firstprivate(c, lo, hi)
+        Mblock(1,c) = sum(solution%Mx(lo:hi))
+        Mblock(2,c) = sum(solution%My(lo:hi))
+        Mblock(3,c) = sum(solution%Mz(lo:hi))
+        !$omp end task
+    end do
+    !$omp end taskgroup
+    Mavg = 0.0_DP
+    do c = 1, nblocks
+        Mavg = Mavg + Mblock(:,c)
+    end do
+    Mavg = Mavg/ntot * problem%VfracOcc
 
-    solution%HmX = solution%HmX + problem%Kxx_shape * Mavg(1) * problem%Mfact + problem%Kxy_shape * Mavg(2) * problem%Mfact + problem%Kxz_shape * Mavg(3) * problem%Mfact
-    solution%HmY = solution%HmY + problem%Kxy_shape * Mavg(1) * problem%Mfact + problem%Kyy_shape * Mavg(2) * problem%Mfact + problem%Kyz_shape * Mavg(3) * problem%Mfact
-    solution%HmZ = solution%HmZ + problem%Kxz_shape * Mavg(1) * problem%Mfact + problem%Kyz_shape * Mavg(2) * problem%Mfact + problem%Kzz_shape * Mavg(3) * problem%Mfact
+    !$omp taskgroup
+    do c = 1, nblocks
+        lo = (c-1) * par_grain + 1
+        hi = min( c * par_grain, ntot )
+        !$omp task default(shared) firstprivate(lo, hi) private(i)
+        do i = lo, hi
+            solution%HmX(i) = solution%HmX(i) + problem%Kxx_shape(i) * Mavg(1) * problem%Mfact(i) + problem%Kxy_shape(i) * Mavg(2) * problem%Mfact(i) + problem%Kxz_shape(i) * Mavg(3) * problem%Mfact(i)
+            solution%HmY(i) = solution%HmY(i) + problem%Kxy_shape(i) * Mavg(1) * problem%Mfact(i) + problem%Kyy_shape(i) * Mavg(2) * problem%Mfact(i) + problem%Kyz_shape(i) * Mavg(3) * problem%Mfact(i)
+            solution%HmZ(i) = solution%HmZ(i) + problem%Kxz_shape(i) * Mavg(1) * problem%Mfact(i) + problem%Kyz_shape(i) * Mavg(2) * problem%Mfact(i) + problem%Kzz_shape(i) * Mavg(3) * problem%Mfact(i)
+        end do
+        !$omp end task
+    end do
+    !$omp end taskgroup
+    deallocate( Mblock )
 
     end subroutine applyShapeCorrection
 
@@ -3028,6 +3503,7 @@ end subroutine updateDemagfieldDipFmm
     type(MicroMagSolution),intent(inout) :: solution        !> Solution data structure
 
     integer, save :: itimer = 0
+    logical :: exchDirect
 #if USE_CDFMM
     integer :: cdfmm_ierr
     character(len=512) :: cdfmm_message
@@ -3056,6 +3532,8 @@ end subroutine updateDemagfieldDipFmm
                 call displayGUIMessage('Falling back to the regular demag calculation')
                 problem%use_cdfmm = .false.
                 call ComputeDemagfieldTensor(problem)
+            else if (len_trim(cdfmm_message) > 0) then
+                call displayGUIMessage(trim(cdfmm_message))
             end if
         else
 #endif
@@ -3073,8 +3551,15 @@ end subroutine updateDemagfieldDipFmm
     call ComputeAnisotropyTerm3D( problem )
     
     !Exhange term matrix
-    call ComputeExchangeTerm3D( problem%grid, problem%A_exch, problem, solution )
-    call initExchangeGpu( problem )
+    !On a uniform grid with the exchange field on the GPU the operator is handed over row by
+    !row and never exists on the host; otherwise it is built, uploaded and released again
+    call initExchangeGpuDirect( problem, solution, exchDirect )
+    if ( .not. exchDirect ) then
+        call ComputeExchangeTerm3D( problem%grid, problem%A_exch, problem, solution )
+        call initExchangeGpu( problem )
+        call releaseHostExchange( problem, solution )
+        call dropReturnedExchange( problem, solution )
+    endif
 
     !Spin-transfer torque: ( u . grad ) per cell (see addSTTField)
     call ComputeSTTOperator( problem )
@@ -3132,8 +3617,10 @@ end subroutine updateDemagfieldDipFmm
     !> @author Juliane Bjørn Budde, jbjbu@dtu.dk, DTU, 2026
     !> @brief
     !> Stops on settings that FFT demag convolution (DemagApproximationConvolution) does not support.
-    !> Convolution relies on the translation invariance of a uniform grid,
-    !> does not yet include the periodic copies of the macrogeometry and stores no dense demag tensor
+    !> Convolution relies on the translation invariance of a uniform grid, so it takes a uniform
+    !> grid or a grid of unstructured prisms that is a voxelised solid (equal axis-aligned cells
+    !> on one lattice, see findVoxelLattice), but no tetrahedra or graded prisms;
+    !> it does not yet include the periodic copies of the macrogeometry and stores no dense demag tensor
     !> that would be written to or read from disk.
     !> Always uses the cell-averaged (Newell, DOI: 10.1029/93JB00694) tensor, from its asymptotic
     !> expansion beyond about 10 cells (see DemagConvolution)
@@ -3141,9 +3628,26 @@ end subroutine updateDemagfieldDipFmm
     !---------------------------------------------------------------------------
     subroutine checkDemagConvolutionInput( problem )
     type(MicroMagProblem),intent(in) :: problem ! Problem data structure
+    integer :: n(3), stat
+    real(DP) :: h(3)
+    integer,allocatable,dimension(:) :: cellBox
+    character(len=80) :: why
+    character(len=100) :: prog_str
 
-    if ( problem%grid%gridType .ne. gridTypeUniform ) then 
+    if ( problem%grid%gridType .eq. gridTypeUnstructuredPrisms ) then
+        call findVoxelLattice( problem%grid%pts, problem%grid%abc, n, h, cellBox, stat, why )
+        if ( stat .ne. 0 ) then
+            call displayGUIMessage( 'MagTense: the convolution demag approximation needs a prism grid' )
+            call displayGUIMessage( 'MagTense: of equal axis-aligned cells on one lattice, but' )
+            call displayGUIMessage( 'MagTense: ' // trim(why) )
+            call abortMagTense( 'checkDemagConvolutionInput: the prisms are not on one lattice' )
+        endif
+        write(prog_str,'(A,I0,A,I0,A,I0,A,F5.3,A)') 'Demag convolution on a ', n(1), ' x ', n(2), ' x ', n(3), &
+            ' lattice (', real( size(cellBox), DP ) / ( real( n(1), DP ) * n(2) * n(3) ), ' filled)'
+        call displayGUIMessage( trim(prog_str) )
+    elseif ( problem%grid%gridType .ne. gridTypeUniform ) then
         call displayGUIMessage( 'MagTense: the convolution demag approximation needs a uniform grid' )
+        call displayGUIMessage( 'MagTense: or a prism grid of equal axis-aligned cells on one lattice' )
         call abortMagTense( 'checkDemagConvolutionInput: convolution needs a uniform grid' )
     endif
     if ( .not. all( problem%macrogrid%n_macro .eq. 0 ) ) then
@@ -3169,6 +3673,37 @@ end subroutine updateDemagfieldDipFmm
     endif
 
     end subroutine checkDemagConvolutionInput
+
+
+    !>-----------------------------------------
+    !> @brief
+    !> Sets up the plan of the FFT demag convolution (gb_demagConv) for the grid: the uniform grid
+    !> itself, or the bounding box of the lattice of a voxelised prism grid with the box index of
+    !> every cell (findVoxelLattice; checkDemagConvolutionInput has accepted the grid already)
+    !> @param[in] problem the struct containing the problem
+    !> @param[in] buildKernel build the kernel on the host now (see initDemagConvolution)
+    !>-----------------------------------------
+    subroutine initDemagConvPlan( problem, buildKernel )
+    type(MicroMagProblem),intent(in) :: problem
+    logical,intent(in) :: buildKernel
+    integer :: n(3), stat
+    real(DP) :: h(3)
+    integer,allocatable,dimension(:) :: cellBox
+    character(len=80) :: why
+
+    if ( problem%grid%gridType .eq. gridTypeUnstructuredPrisms ) then
+        call findVoxelLattice( problem%grid%pts, problem%grid%abc, n, h, cellBox, stat, why )
+        !Not reached: checkDemagConvolutionInput has stopped on such a grid. This also runs from the
+        !field loop (the GPU fallback in updateDemagfield), inside an OpenMP parallel region, where
+        !abortMagTense must not be called
+        if ( stat .ne. 0 ) error stop 'initDemagConvPlan: the prisms are not on one lattice'
+        call initDemagConvolution( gb_demagConv, n, h, buildKernel=buildKernel, cellBox=cellBox )
+    else
+        call initDemagConvolution( gb_demagConv, (/ problem%grid%nx, problem%grid%ny, problem%grid%nz /), &
+            (/ problem%grid%dx, problem%grid%dy, problem%grid%dz /), buildKernel=buildKernel )
+    endif
+
+    end subroutine initDemagConvPlan
     
     !>-----------------------------------------
     !> @author Kaspar K. Nielsen, kasparkn@gmail.com, DTU, 2019
@@ -3298,8 +3833,7 @@ end subroutine updateDemagfieldDipFmm
     !and none of the dense matrices below. Ms is applied to M in updateDemagfield instead.
     if ( problem%demag_approximation .eq. DemagApproximationConvolution ) then ! edit by Juliane, jbjbu@dtu.dk
         !The kernel is built by initDemagConvKernel: straight onto the GPU with CUDA, on the host otherwise
-        call initDemagConvolution( gb_demagConv, (/ nx, ny, nz /), &
-            (/ problem%grid%dx, problem%grid%dy, problem%grid%dz /), buildKernel=.false. )
+        call initDemagConvPlan( problem, .false. )
         call initDemagConvKernel( problem )
         call trace%end( "ComputeDemagfieldTensor", itimer=itimer, verbose=1 )
         return
@@ -3818,7 +4352,7 @@ end subroutine updateDemagfieldDipFmm
     !--- updateAnisotropy and computeEnergies take a Kfact_arr that is not allocated as no general term.
     
     !The three ways of specifying the anisotropy are not combined by the code below: the uniaxial
-    !K0 is evaluated through its own Axx..Azz path in updateAnisotropy, while the cubic K1/K2 and
+    !K0 is evaluated through its own path in updateAnisotropy, while the cubic K1/K2 and
     !the general K0_arr share the Kfact_arr path. Combining K0 with either of the other two used to
     !drop the other term without saying so, so it is now rejected outright. K1/K2 and K0_arr are
     !compatible - they live in the same rotated frame - and are summed.
@@ -3834,19 +4368,13 @@ end subroutine updateDemagfieldDipFmm
         !Note: this branch deliberately does not touch problem%CrystalAxis. It used to overwrite
         !row 3 with u_ea and leave rows 1 and 2 at whatever the caller passed, which produced a
         !frame that is not orthonormal in general. Nothing read it - updateAnisotropy evaluates the
-        !uniaxial term through the Axx..Azz products below and never rotates - so the assignment
+        !uniaxial term from u_ea itself and never rotates - so the assignment
         !was dead, and a later change that did start using CrystalAxis here would have silently
         !inherited the broken frame. Building a proper frame from u_ea is only meaningful if the
         !uniaxial term ever moves onto the Kfact_arr path, which it cannot while K0 is exclusive
         !with K1/K2/K0_arr.
-        allocate(problem%Axx(ntot),problem%Axy(ntot),problem%Axz(ntot), &
-                 problem%Ayy(ntot),problem%Ayz(ntot),problem%Azz(ntot))
-        problem%Axx = problem%u_ea(:,1) * problem%u_ea(:,1)
-        problem%Axy = problem%u_ea(:,1) * problem%u_ea(:,2)
-        problem%Axz = problem%u_ea(:,1) * problem%u_ea(:,3)
-        problem%Ayy = problem%u_ea(:,2) * problem%u_ea(:,2)
-        problem%Ayz = problem%u_ea(:,2) * problem%u_ea(:,3)
-        problem%Azz = problem%u_ea(:,3) * problem%u_ea(:,3)
+        !The field is 2 Kfact (u_ea . m) u_ea, evaluated from u_ea directly (uniaxialAnisotropyField);
+        !the six products u_ea u_ea^T per cell that used to be stored here (Axx..Azz) are not needed
 
         
     else if ( hasK0arr .or. hasCubic ) then

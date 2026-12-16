@@ -43,11 +43,11 @@ def _problem(hysteresis_solver: str = "static") -> MicromagProblem:
 def _fortran_result(n_fields: int, n_accepted: int) -> list:
     """Build a recognizable result in the unified f2py output order.
 
-    ``RunMicroMagSimulation`` returns 21 values. Index 7 is the accepted-field
+    ``RunMicroMagSimulation`` returns 22 values. Index 7 is the accepted-field
     count, indices 8-13 contain the exchange-matrix data that historically started
-    at index 7 for static simulations, and indices 14-20 are the energies, the
-    relaxation diagnostics and the applied fields, which the wrapper moves onto the
-    problem object.
+    at index 7 for static simulations, and indices 14-21 are the energies, the
+    relaxation diagnostics, the applied fields and the average magnetization,
+    which the wrapper moves onto the problem object.
     """
     field_shape = (2, 1, n_fields, 3)
     return [
@@ -72,6 +72,7 @@ def _fortran_result(n_fields: int, n_accepted: int) -> list:
         np.full(n_fields, -1),                    # status
         np.full(n_fields, 0.5),                   # lowest Hessian eigenvalue
         np.arange(3 * n_fields, dtype=float).reshape(n_fields, 3),  # applied fields
+        np.full((n_fields, 3), 300.0),            # average magnetization
     ]
 
 

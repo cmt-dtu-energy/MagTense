@@ -271,6 +271,12 @@ properties
     fmm_root
     fmm_align
 
+    %ret_exch: 1 to get the exchange operator that MagTense built back in GridInfo
+    %(ExchMat_r, ExchMat_c, ExchMat_v, see setReturnExchangeMatrix). Off by default: the
+    %copy is 112 bytes per cell on a uniform grid, and with it wanted the operator cannot be
+    %built directly on the GPU.
+    ret_exch
+
     %Optional exchange stiffness at the interface between two materials. phase_id gives
     %the material index (1..n_phase) of every tile and A_int is a symmetric
     %n_phase-by-n_phase table of interface exchange values in J/m. A negative entry means
@@ -620,6 +626,9 @@ methods
         obj.fmm_root = [0, 0, 0, -1];
         obj.fmm_align = int32(1);
 
+        %the exchange operator is not returned in GridInfo unless asked for
+        obj.ret_exch = int32(0);
+
         %One material, i.e. the harmonic mean everywhere, which is the previous behaviour.
         obj.n_phase = int32(1);
         obj.phase_id = ones(obj.ntot,1);
@@ -700,6 +709,17 @@ methods
        end
     end
     
+    function obj = setReturnExchangeMatrix( obj, enabled )
+    % Return the exchange operator that MagTense built in GridInfo (ExchMat_r, ExchMat_c,
+    % ExchMat_v, ExchMat_nr, ExchMat_nc), e.g. to pass it to a later run with
+    % setExchangeMatrixCOO. Off by default.
+        if enabled
+           obj.ret_exch = int32(1);
+        else
+           obj.ret_exch = int32(0);
+        end
+    end
+
     function obj = setUseDipFmm( obj, enabled )
     % Evaluate the demagnetization field with dip-fmm instead of the dense tensor. The
     % settings are the fmm_* properties; on the GPU when useCuda is set.
@@ -975,7 +995,9 @@ methods
             case 'convolution'
                 %use FFT convolution with the cell-averaged (Newell) demag tensor,
                 %from its asymptotic expansion beyond about 10 cells
-                %uniform grid only, no dense tensor, no n_macro copies. Reduces memory usage and time.
+                %uniform grid, or an unstructured prism grid that is a voxelised solid (all cells
+                %the same axis-aligned box, centres on one lattice of that cell size); no dense
+                %tensor, no n_macro copies. Reduces memory usage and time.
                 %With CUDA the convolution runs on the GPU (cuFFT, single precision).
                 obj.dem_appr = int32(6);
             otherwise

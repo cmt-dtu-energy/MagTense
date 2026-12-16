@@ -47,8 +47,11 @@ subroutine loadMicroMagProblem( ntot, grid_n, grid_L, grid_type, u_ea, ProblemMo
     integer(4),intent(in) :: ProblemMode, solver, useCuda, dem_appr
     integer(4),intent(in) :: N_ret, N_load, setTimeDis, useCVODE, useReturnHall, useAvgN, useDemag, exch_meth, exch_intpn, passExch
     real(8),intent(in) :: gamma, alpha, tol, thres, conv_tol, dem_thres
-	real(8),dimension(ntot),intent(in) :: A0, Ms, K0, K1, K2, temperature
-	real(8),dimension(:,:,:),intent(in) :: K0_arr
+	real(8),dimension(ntot),intent(in) :: A0, Ms, K0
+	!K1, K2 and temperature have ntot entries, or one entry that is zero when the term is not
+	!used: the solver only asks whether any entry is non-zero before it reads them per cell
+	real(8),dimension(:),intent(in) :: K1, K2, temperature
+real(8),dimension(:,:,:),intent(in) :: K0_arr
 	real(8),dimension(:,:,:),intent(in):: crysaxis
     integer(4), dimension(3) :: N_ave
     real(8) :: demag_fac
@@ -159,9 +162,12 @@ subroutine loadMicroMagProblem( ntot, grid_n, grid_L, grid_type, u_ea, ProblemMo
     problem%K0 = K0
     problem%gamma = gamma
     problem%alpha0 = alpha
-    allocate( problem%temperature(ntot) )
+    if ( .not. perCellOrZero( K1 ) .or. .not. perCellOrZero( K2 ) .or. .not. perCellOrZero( temperature ) ) then
+        error stop 'loadMicroMagProblem: K1, K2 and temperature need one value per cell, or a single zero'
+    endif
+    allocate( problem%temperature(size(temperature)) )
     problem%temperature = temperature
-    
+
     !Applied field as a function of time evaluated at the timesteps specified in nt_Hext
     !problem%Hext(:,1) is the time grid while problem%Hext(:,2:4) are the x-,y- and z-components of the applied field
     problem%Hext = Hext
@@ -291,6 +297,19 @@ subroutine loadMicroMagProblem( ntot, grid_n, grid_L, grid_type, u_ea, ProblemMo
 	!that is not allocated as zero and crystal axes that are not allocated as the unit matrix.
     problem%K1 = k1
     problem%K2 = k2
+    !The cubic term reads both constants per cell: the one that came as a single zero is zero in every cell
+    if ( any( k1 .ne. 0 ) .or. any( k2 .ne. 0 ) ) then
+        if ( size(k1) .ne. ntot ) then
+            deallocate( problem%K1 )
+            allocate( problem%K1(ntot) )
+            problem%K1 = 0
+        endif
+        if ( size(k2) .ne. ntot ) then
+            deallocate( problem%K2 )
+            allocate( problem%K2(ntot) )
+            problem%K2 = 0
+        endif
+    endif
     if ( any( k0_arr .ne. 0 ) ) problem%K0_arr = k0_arr
     if ( any( k0_arr .ne. 0 ) .or. any( k1 .ne. 0 ) .or. any( k2 .ne. 0 ) ) problem%CrystalAxis = crysaxis
 
@@ -318,6 +337,19 @@ subroutine loadMicroMagProblem( ntot, grid_n, grid_L, grid_type, u_ea, ProblemMo
     !----------------------------------------------------------------------------------
 
     call trace%end("loadMicroMagProblem", itimer=itimer, verbose=1)
+
+    contains
+
+    !> True for an array with one value per cell, and for the single zero that stands for a term
+    !> that is not used
+    logical function perCellOrZero( a )
+    real(8),dimension(:),intent(in) :: a
+    if ( size(a) .eq. 1 .and. ntot .ne. 1 ) then
+        perCellOrZero = ( a(1) .eq. 0 )
+    else
+        perCellOrZero = ( size(a) .eq. ntot )
+    endif
+    end function perCellOrZero
 end subroutine loadMicroMagProblem
 
 

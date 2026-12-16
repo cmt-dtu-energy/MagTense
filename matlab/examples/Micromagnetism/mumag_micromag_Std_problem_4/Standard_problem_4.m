@@ -110,6 +110,7 @@ switch options.mesh_type
     case 'uniform'
         % Construct a default problem, with a grid with size (nx,ny,nz)
         problem_ini = DefaultMicroMagProblem(resolution(1),resolution(2),resolution(3));
+        problem_ini = problem_ini.setReturnExchangeMatrix(true);   % GridInfo.ExchMat_* is passed on below
 
     case 'unstructuredPrisms'
         [data] = load(options.mesh_file);
@@ -119,6 +120,7 @@ switch options.mesh_type
         resolution = [length(pos_out) 1 1];
         disp(['Prisms N_grid = ' num2str(prod(resolution))])
         problem_ini = DefaultMicroMagProblem(resolution(1),resolution(2),resolution(3));
+        problem_ini = problem_ini.setReturnExchangeMatrix(true);   % GridInfo.ExchMat_* is passed on below
         problem_ini = problem_ini.setMicroMagGridType('unstructuredPrisms');
 
         %--- Information on the grid

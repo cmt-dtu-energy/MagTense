@@ -85,7 +85,7 @@ module EnergyMinimizer
         real :: eig_tol = 1.0e-2      !> saddle_check 2: relative accuracy of the lowest Hessian eigenvalue (absolute floor eig_tol * H_scale / 100)
         integer :: eig_maxiter = 60   !> saddle_check 2: cap on the Lanczos steps per check (one field evaluation each)
         real,dimension(:),allocatable :: weights !> saddle_check 2: weight of every vector in the energy, Ms_i V_i; uniform when not allocated
-        real,dimension(:),allocatable :: eig_start !> saddle_check 2: Lanczos start vector (3n), e.g. the eigenvector of a similar state; random when not allocated
+        real,dimension(:),allocatable :: eig_start !> saddle_check 2: Lanczos start vector (3n), e.g. the eigenvector of a similar state; random when not allocated. Copied; hand it over in result%eig_vec instead to avoid the copy
         real,dimension(:),allocatable :: precond !> Diagonal preconditioner: vector i steps tau * precond(i) (n), e.g. a typical over its own curvature; plain BB when not allocated
         integer :: stall_window = 0   !> Stall exit: iterations without a stall_gain improvement of the best torque after which a descent is stuck (0: off)
         real :: stall_mult = 2.0      !> Stall exit: a stuck descent whose best torque is within stall_mult * tol is accepted (status 4)
@@ -102,7 +102,7 @@ module EnergyMinimizer
         real :: tau_last = 0.0        !> Step length of the last iteration, a curvature estimate the next call can start from (tau_init)
         real :: eig_min = 0.0         !> saddle_check 2: lowest Hessian eigenvalue of the returned state, relative to H_scale
         integer :: n_eig = 0          !> saddle_check 2: Lanczos steps spent over all checks
-        real,dimension(:),allocatable :: eig_vec !> saddle_check 2: the eigenvector of eig_min (3n), tangent to the returned state
+        real,dimension(:),allocatable :: eig_vec !> saddle_check 2: the eigenvector of eig_min (3n), tangent to the returned state. Allocated on entry it is the Lanczos start vector, like eig_start
     end type MinimizerResult
 
     integer,parameter,private :: n_hist = 10         !> Window of the non-monotone energy watchdog
@@ -120,11 +120,15 @@ module EnergyMinimizer
     !> vector (two numbers per cell instead of three, see tangentPack), and single precision is
     !> enough: the Hessian products they span are finite differences of a field that is itself
     !> evaluated in single precision (the demag field), with a relative error near 1e-3, and the
-    !> eigenvalue is only wanted to eig_tol = 1e-2. With eig_maxiter = 60 the basis then takes
-    !> 2 x 60 x 4 = 480 bytes per cell instead of 3 x 60 x 8 = 1440. All arithmetic on the vectors
-    !> is still done in double precision.
+    !> eigenvalue is only wanted to eig_tol = 1e-2. A vector then takes 2 x 4 = 8 bytes per cell
+    !> instead of 3 x 8 = 24. All arithmetic on the vectors is still done in double precision.
     integer,parameter,private :: lanczos_kind = selected_real_kind(6, 37)
-    private :: tangentBasis, tangentPack, tangentUnpack
+    !> Most Lanczos vectors held at once, and the Ritz vectors a full basis is restarted with (see
+    !> lowestEigenpair). The basis takes 8 x eig_basis bytes per cell.
+    integer,parameter,private :: eig_basis = 24
+    integer,parameter,private :: eig_keep = 8
+    private :: tangentBasis, tangentPack, tangentUnpack, tangentUnpackStored
+    private :: lanczosSweep, lanczosStore, lanczosCombine, lanczosRestart
     !> Entries per task of the loops over the state. The minimizer runs on the master thread of the
     !> solver's parallel region, so these loops are split into blocks, each an OpenMP task for the
     !> other threads of the team (serial outside a parallel region). Explicit tasks rather than
@@ -157,7 +161,7 @@ module EnergyMinimizer
     procedure(heff_fct) :: heff
     procedure(energy_fct) :: energy
     real,dimension(:),intent(in) :: m0
-    real,dimension(:),intent(inout) :: m
+    real,dimension(:),intent(inout),target :: m
     integer,intent(in) :: n
     type(MinimizerSettings),intent(in) :: settings
     type(MinimizerResult),intent(inout) :: result
@@ -168,7 +172,14 @@ module EnergyMinimizer
     real,intent(in) :: tol, thres_value, conv_tol
     integer,intent(in) :: useCVODE, callback_display
 
-    real,dimension(:),allocatable :: H, m_prev, g, g_prev, tq, tq_prev, m_best, u, w, m_stall
+    !The state and the gradient of the current and of the previous iterate change roles every
+    !iteration instead of being copied: m_buf is the second state next to the argument m, g_a and
+    !g_b the two gradients, and the pointers say which is which (see descend). The torque is not
+    !kept: the step only needs its length, which is that of the gradient g = m x tq for a unit m.
+    real,dimension(:),allocatable,target :: m_buf, g_a, g_b
+    real,dimension(:),allocatable,target :: m_stall
+    real,dimension(:),allocatable :: H, m_best, w, wk
+    real,dimension(:),pointer :: g, g_prev
     real,dimension(:),allocatable :: t_out_fb
     real,dimension(:,:),allocatable :: y_fb
     real,dimension(n_hist) :: E_hist
@@ -176,15 +187,20 @@ module EnergyMinimizer
     real :: E, E_best, tq_max, tq_rel, tq_best, tau, E_stop, lambda, umax
     real :: tq_stall, E_stall, tq_progress   !> stall exit: best torque of the descent, its energy, and the best at the last progress
     real :: tqc_max                          !> largest preconditioned torque c_i |tq_i| (the plain one without a preconditioner)
-    integer :: n_eig
+    real :: admix
+    integer :: n_eig, n_minit
     logical :: eig_ok
     integer :: k, i_round, i_sc, n_iter_total, status, nt, n_display, k_cap, k_progress
     logical :: converged, stalled, aborted, stall_accepted, stall_best
     real :: dM_moved
     character*(256) :: prog_str
 
-    allocate( H(3*n), m_prev(3*n), g(3*n), g_prev(3*n), tq(3*n), tq_prev(3*n), m_best(3*n) )
+    allocate( H(3*n), m_buf(3*n), g_a(3*n), g_b(3*n) )
+    !Only the random-nudge saddle check keeps a copy of the state it nudges
+    if ( settings%saddle_check .eq. 1 ) allocate( m_best(3*n) )
     if ( settings%stall_window .gt. 0 ) allocate( m_stall(3*n) )
+    g => g_a
+    g_prev => g_b
     stall_accepted = .false.
     n_display = max( 1, settings%display_every )
 
@@ -255,35 +271,51 @@ module EnergyMinimizer
             !evaluation each). Positive means minimum. Negative means saddle, and the eigenvector is
             !the direction of steepest descent out of it, so the state is pushed along it and
             !relaxed again, then checked again.
-            allocate( u(3*n), w(n) )
+            !The eigenvector is kept in result%eig_vec throughout: it comes in as the start vector
+            !(the eigenvector of a similar state, e.g. the previous field; zero or not allocated
+            !for a random one) and every check replaces it with the eigenvector it found. The
+            !work arrays of the descent are free during a check and are lent to it: the previous
+            !gradient, the second state, the field, and the best state of the stall exit (a work
+            !array of its own without one).
+            allocate( w(n) )
+            if ( .not. allocated(m_stall) ) allocate( wk(3*n) )
             if ( allocated(settings%weights) ) then
                 w = settings%weights * ( real(n) / sum(settings%weights) )
             else
                 w = 1.0
             endif
+            if ( allocated(settings%eig_start) ) result%eig_vec = settings%eig_start
+            if ( allocated(result%eig_vec) ) then
+                if ( size(result%eig_vec) .ne. 3*n ) deallocate( result%eig_vec )
+            endif
+            if ( .not. allocated(result%eig_vec) ) then
+                allocate( result%eig_vec(3*n) )
+                result%eig_vec = 0.0
+            endif
             do i_sc = 1, n_saddle_max
-                if ( i_sc .eq. 1 .and. allocated(settings%eig_start) ) then
-                    u = settings%eig_start
-                else if ( i_sc .eq. 1 ) then
-                    u = 0.0
-                endif
                 !The finite differences need the gradient at exactly this state, so it is evaluated
                 !afresh rather than taken from the descent (one field evaluation).
                 call heff( m, H )
-                call torqueAndGradient( m, H, n, tq, g, tq_max )
-                !u enters as the start vector (the eigenvector of the previous check or field, or zero
-                !for a random one) and leaves as the eigenvector
+                call gradientPass( m, H, n, g, tq_max, tqc_max )
                 !Between neighbouring fields the handed-over eigenvector is close and a small random
                 !admixture with a few steps suffices; after a push off a saddle the state has moved and
                 !the search starts from an equal mix with more steps.
                 if ( i_sc .eq. 1 ) then
+                    admix = 0.1
+                    n_minit = eig_minit
+                else
+                    admix = 1.0
+                    n_minit = eig_minit_moved
+                endif
+                if ( allocated(m_stall) ) then
                     call lowestEigenpair( heff, m, g, n, w, settings%H_scale, settings%eig_tol, settings%eig_maxiter, &
-                                          eig_minit, 0.1, lambda, u, n_eig, eig_ok, callback )
+                                          n_minit, admix, lambda, result%eig_vec, n_eig, eig_ok, callback, &
+                                          g_prev, m_stall, m_buf, H )
                 else
                     call lowestEigenpair( heff, m, g, n, w, settings%H_scale, settings%eig_tol, settings%eig_maxiter, &
-                                          eig_minit_moved, 1.0, lambda, u, n_eig, eig_ok, callback )
+                                          n_minit, admix, lambda, result%eig_vec, n_eig, eig_ok, callback, &
+                                          g_prev, wk, m_buf, H )
                 endif
-                result%eig_vec = u
                 result%n_eig = result%n_eig + n_eig
                 result%eig_min = lambda / settings%H_scale
                 if ( .not. eig_ok ) then
@@ -294,8 +326,8 @@ module EnergyMinimizer
                 write(prog_str,'(A,ES10.3,A)') 'Minimizer: saddle, lowest Hessian eigenvalue ', lambda / settings%H_scale, ' H_scale, descending'
                 call callback( trim(prog_str), -1 )
                 !Push along the eigenvector so that the most displaced vector rotates by saddle_pert
-                umax = sqrt( maxval( u(1:n)**2 + u(n+1:2*n)**2 + u(2*n+1:3*n)**2 ) )
-                m = m + ( settings%saddle_pert / max( umax, tiny(1.0) ) ) * u
+                umax = sqrt( maxval( result%eig_vec(1:n)**2 + result%eig_vec(n+1:2*n)**2 + result%eig_vec(2*n+1:3*n)**2 ) )
+                m = m + ( settings%saddle_pert / max( umax, tiny(1.0) ) ) * result%eig_vec
                 call normalizeVectors( m, n )
                 k_cap = settings%maxiter
                 E_stop = -huge(1.0)
@@ -304,7 +336,8 @@ module EnergyMinimizer
                 n_iter_total = n_iter_total + k
                 if ( aborted .or. .not. converged ) exit
             end do
-            deallocate( u, w )
+            deallocate( w )
+            if ( allocated(wk) ) deallocate( wk )
         endif
         if ( aborted ) exit
 
@@ -328,7 +361,7 @@ module EnergyMinimizer
 
         if ( settings%fallback .eq. 0 .or. i_round .eq. n_round_max ) exit
         !A state that has already moved too far is not worth a time integration
-        if ( abortCheck() ) exit
+        if ( abortCheck( m ) ) exit
 
         !Fall back to the ODE integration over the requested time window from the current state,
         !then try the minimizer again from where it ends up
@@ -339,7 +372,7 @@ module EnergyMinimizer
                 callback_display, tol, thres_value, useCVODE, t_conv, conv_tol )
         m = y_fb(:,nt)
         deallocate( t_out_fb, y_fb )
-        if ( abortCheck() ) exit
+        if ( abortCheck( m ) ) exit
     end do
 
     if ( aborted ) then
@@ -354,7 +387,8 @@ module EnergyMinimizer
     result%status = status
     result%tau_last = tau
 
-    deallocate( H, m_prev, g, g_prev, tq, tq_prev, m_best )
+    deallocate( H, m_buf, g_a, g_b )
+    if ( allocated(m_best) ) deallocate( m_best )
     if ( allocated(m_stall) ) deallocate( m_stall )
 
     contains
@@ -362,7 +396,8 @@ module EnergyMinimizer
     !> Field, torque, energy and first step length at the current state m
     subroutine startState()
         call heff( m, H )
-        call torqueAndGradient( m, H, n, tq, g, tq_max )
+        !(tqc_max: the largest preconditioned torque, which bounds the first step below)
+        call gradientPass( m, H, n, g, tq_max, tqc_max, settings%precond )
         call energy( E4 )
         E = sum( E4 )
         E_hist = E
@@ -374,14 +409,13 @@ module EnergyMinimizer
             tq_stall = tq_rel
             tq_progress = tq_rel
             E_stall = E
-            m_stall = m
+            call copyVector( m, m_stall )
             k_progress = 0
         endif
         !The first step: rot_init on the most-torqued vector, unless the caller hands over the step
         !length of a previous, similar minimization - a start close to the minimum (the secant
         !predictor) has a torque far smaller than the curvature, and a fixed rotation overshoots it
         !With the preconditioner, vector i rotates by tau c_i |tq_i|, so the bounds use max c_i |tq_i|
-        tqc_max = stepTorqueMax( tq, n, settings%precond )
         if ( settings%tau_init .gt. 0.0 ) then
             tau = min( settings%tau_init, settings%maxrot / max( tqc_max, tiny(1.0) ) )
         else
@@ -405,6 +439,13 @@ module EnergyMinimizer
         logical,intent(in) :: extend
         real :: E_ref, tau_cap, ss, sy, yy, E_low
         integer :: n_shrink, n_ext, w_ext, n_low
+        real,dimension(:),pointer :: mc, mp, p_swap
+
+        !mc is the current state and mp the previous one. The descent starts with the state in the
+        !argument m and ends with it there: when the last iterate sits in m_buf it is copied back
+        !once, after the loop.
+        mc => m
+        mp => m_buf
 
         n_ext = 0
         w_ext = max( 1, settings%maxiter / 4 )
@@ -412,13 +453,19 @@ module EnergyMinimizer
         n_low = 0
         do while ( .not. converged .and. k .lt. k_cap )
             k = k + 1
-            call copyState( m, g, tq, m_prev, g_prev, tq_prev )
+            !The current iterate becomes the previous one; the new one overwrites the one before that
+            p_swap => mc
+            mc => mp
+            mp => p_swap
+            p_swap => g
+            g => g_prev
+            g_prev => p_swap
 
             !Trial step, halved until the energy watchdog is satisfied
             n_shrink = 0
             do
-                call cayleyUpdate( m_prev, tq_prev, g_prev, tau, n, m, settings%precond )
-                call heff( m, H )
+                call cayleyUpdate( mp, g_prev, tau, n, mc, settings%precond )
+                call heff( mc, H )
                 call energy( E4 )
                 E = sum( E4 )
                 E_ref = maxval( E_hist )
@@ -438,14 +485,15 @@ module EnergyMinimizer
             E_hist(n_hist) = E
             if ( E .lt. E_stop ) exit
 
-            call torqueAndGradient( m, H, n, tq, g, tq_max )
+            !The gradient, the largest torques and the products of the next step length in one pass
+            call gradientPass( mc, H, n, g, tq_max, tqc_max, settings%precond, mp, g_prev, ss, sy, yy )
             tq_rel = tq_max / settings%H_scale
             if ( tq_rel .lt. settings%tol ) then
                 converged = .true.
                 exit
             endif
             if ( k .ge. abort_minit .and. mod(k, abort_every) .eq. 0 ) then
-                if ( abortCheck() ) exit
+                if ( abortCheck( mc ) ) exit
             endif
 
             if ( extend ) then
@@ -473,7 +521,9 @@ module EnergyMinimizer
                 if ( tq_rel .lt. tq_stall ) then
                     tq_stall = tq_rel
                     E_stall = E
-                    m_stall = m
+                    !The state is only read back by the exit below, which is not reached with the
+                    !best torque outside the band, so it is not copied out there
+                    if ( tq_rel .le. settings%stall_mult * settings%tol ) call copyVector( mc, m_stall )
                 endif
                 if ( tq_stall .gt. settings%stall_mult * settings%tol .or. tq_stall .lt. stall_gain * tq_progress ) then
                     tq_progress = tq_stall
@@ -483,7 +533,7 @@ module EnergyMinimizer
                     write(prog_str,'(A,I7,A,ES9.2,A,F5.2,A)') 'Minimizer stuck after iter ', k, &
                         '; best state accepted, torque ', tq_stall, ' (', tq_stall / settings%tol, ' tol)'
                     call callback( trim(prog_str), -1 )
-                    m = m_stall
+                    call copyVector( m_stall, mc )
                     E = E_stall
                     tq_rel = tq_stall
                     converged = .true.
@@ -494,7 +544,6 @@ module EnergyMinimizer
 
             !Barzilai-Borwein step for the next iteration, alternating between the two rules (in the
             !metric of the preconditioner when there is one: ss = s.C^-1 s, yy = y.C y)
-            call stepProducts( m, m_prev, g, g_prev, ss, sy, yy, settings%precond )
             if ( sy .gt. 0.0 .and. yy .gt. 0.0 ) then
                 if ( mod(k,2) .eq. 0 ) then
                     tau = ss / sy
@@ -505,7 +554,7 @@ module EnergyMinimizer
                 !Negative curvature along the step: grow the step and let the cap and the watchdog bound it
                 tau = 2.0 * tau
             endif
-            tau_cap = settings%maxrot / max( stepTorqueMax( tq, n, settings%precond ), tiny(1.0) )
+            tau_cap = settings%maxrot / max( tqc_max, tiny(1.0) )
             tau = min( tau, tau_cap )
 
             !if ( mod(k, n_display) .eq. 0 ) then
@@ -513,23 +562,17 @@ module EnergyMinimizer
             !    call callback( trim(prog_str), -1 )
             !endif
         end do
+        if ( .not. associated( mc, m ) ) call copyVector( mc, m )
     end subroutine descend
 
-    !> Short-circuit test: has the weighted mean of the current m moved further than abort_dM from
+    !> Short-circuit test: has the weighted mean of the state x moved further than abort_dM from
     !> abort_ref? Sets aborted (and dM_moved) and returns it; always false when abort_dM is 0.
-    logical function abortCheck()
+    logical function abortCheck( x )
+        real,dimension(:),intent(in) :: x   !> The state to test
         real,dimension(3) :: mean
         abortCheck = .false.
         if ( settings%abort_dM .le. 0.0 ) return
-        if ( allocated(settings%abort_w) ) then
-            mean(1) = sum( settings%abort_w * m(1:n) )
-            mean(2) = sum( settings%abort_w * m(n+1:2*n) )
-            mean(3) = sum( settings%abort_w * m(2*n+1:3*n) )
-        else
-            mean(1) = sum( m(1:n) ) / real(n)
-            mean(2) = sum( m(n+1:2*n) ) / real(n)
-            mean(3) = sum( m(2*n+1:3*n) ) / real(n)
-        endif
+        call stateMean( x, n, mean, settings%abort_w )
         dM_moved = sqrt( sum( (mean - settings%abort_ref)**2 ) )
         aborted = dM_moved .gt. settings%abort_dM
         abortCheck = aborted
@@ -618,15 +661,202 @@ module EnergyMinimizer
     integer,intent(in) :: n
     real,dimension(:),intent(out) :: v
     real,dimension(3) :: e1, e2
-    integer :: i
+    integer :: i, cb, lo, hi
 
-    do i = 1, n
-        call tangentBasis( m(i), m(n+i), m(2*n+i), e1, e2 )
-        v(i)     = c(i) * e1(1) + c(n+i) * e2(1)
-        v(n+i)   = c(i) * e1(2) + c(n+i) * e2(2)
-        v(2*n+i) = c(i) * e1(3) + c(n+i) * e2(3)
+    do cb = 1, nBlocks( n )
+        lo = (cb-1) * par_grain + 1
+        hi = min( cb * par_grain, n )
+        !$omp task default(shared) firstprivate(lo, hi) private(i, e1, e2)
+        do i = lo, hi
+            call tangentBasis( m(i), m(n+i), m(2*n+i), e1, e2 )
+            v(i)     = c(i) * e1(1) + c(n+i) * e2(1)
+            v(n+i)   = c(i) * e1(2) + c(n+i) * e2(2)
+            v(2*n+i) = c(i) * e1(3) + c(n+i) * e2(3)
+        end do
+        !$omp end task
     end do
+    !$omp taskwait
     end subroutine tangentUnpack
+
+    !>-----------------------------------------
+    !> tangentUnpack for coordinates in the storage precision of the Lanczos vectors
+    !>-----------------------------------------
+    subroutine tangentUnpackStored( m, c, n, v )
+    real,dimension(:),intent(in) :: m
+    real(lanczos_kind),dimension(:),intent(in) :: c
+    integer,intent(in) :: n
+    real,dimension(:),intent(out) :: v
+    real,dimension(3) :: e1, e2
+    real :: c1, c2
+    integer :: i, cb, lo, hi
+
+    do cb = 1, nBlocks( n )
+        lo = (cb-1) * par_grain + 1
+        hi = min( cb * par_grain, n )
+        !$omp task default(shared) firstprivate(lo, hi) private(i, e1, e2, c1, c2)
+        do i = lo, hi
+            call tangentBasis( m(i), m(n+i), m(2*n+i), e1, e2 )
+            c1 = c(i)
+            c2 = c(n+i)
+            v(i)     = c1 * e1(1) + c2 * e2(1)
+            v(n+i)   = c1 * e1(2) + c2 * e2(2)
+            v(2*n+i) = c1 * e1(3) + c2 * e2(3)
+        end do
+        !$omp end task
+    end do
+    !$omp taskwait
+    end subroutine tangentUnpackStored
+
+    !>-----------------------------------------
+    !> One pass in blocks over the new Lanczos vector rt (tangent coordinates): with do_pack it
+    !> is first set to the tangent coordinates of Kv (see tangentPack), then c1 times the stored
+    !> vector i1 and c2 times the stored vector i2 are subtracted (skipped for an index of 0),
+    !> and the weighted inner product of the result with the stored vector i_dot is returned,
+    !> or with itself for i_dot = 0. Doing the subtraction of one Gram-Schmidt step and the
+    !> product of the next in the same pass halves the passes over the basis.
+    !>-----------------------------------------
+    subroutine lanczosSweep( m, Kv, w, n, V, rt, do_pack, i1, c1, i2, c2, i_dot, dot )
+    real,dimension(:),intent(in) :: m, Kv, w
+    integer,intent(in) :: n, i1, i2, i_dot
+    real(lanczos_kind),dimension(:,:),intent(in) :: V
+    real,dimension(:),intent(inout) :: rt
+    logical,intent(in) :: do_pack
+    real,intent(in) :: c1, c2
+    real,intent(out) :: dot
+    real,dimension(:),allocatable :: part
+    real,dimension(3) :: e1, e2
+    real :: s
+    integer :: p, cb, nb, lo, hi
+
+    nb = nBlocks( n )
+    allocate( part(nb) )
+    do cb = 1, nb
+        lo = (cb-1) * par_grain + 1
+        hi = min( cb * par_grain, n )
+        !$omp task default(shared) firstprivate(cb, lo, hi) private(p, e1, e2, s)
+        if ( do_pack ) then
+            do p = lo, hi
+                call tangentBasis( m(p), m(n+p), m(2*n+p), e1, e2 )
+                rt(p)   = e1(1) * Kv(p) + e1(2) * Kv(n+p) + e1(3) * Kv(2*n+p)
+                rt(n+p) = e2(1) * Kv(p) + e2(2) * Kv(n+p) + e2(3) * Kv(2*n+p)
+            end do
+        endif
+        if ( i1 .gt. 0 ) then
+            do p = lo, hi
+                rt(p)   = rt(p)   - c1 * V(p,i1)
+                rt(n+p) = rt(n+p) - c1 * V(n+p,i1)
+            end do
+        endif
+        if ( i2 .gt. 0 ) then
+            do p = lo, hi
+                rt(p)   = rt(p)   - c2 * V(p,i2)
+                rt(n+p) = rt(n+p) - c2 * V(n+p,i2)
+            end do
+        endif
+        s = 0.0
+        if ( i_dot .gt. 0 ) then
+            do p = lo, hi
+                s = s + w(p) * ( V(p,i_dot) * rt(p) + V(n+p,i_dot) * rt(n+p) )
+            end do
+        else
+            do p = lo, hi
+                s = s + w(p) * ( rt(p)**2 + rt(n+p)**2 )
+            end do
+        endif
+        part(cb) = s
+        !$omp end task
+    end do
+    !$omp taskwait
+    dot = sum( part )
+    deallocate( part )
+    end subroutine lanczosSweep
+
+    !>-----------------------------------------
+    !> Stores rt / beta as column col of the Lanczos basis
+    !>-----------------------------------------
+    subroutine lanczosStore( rt, beta, n, V, col )
+    real,dimension(:),intent(in) :: rt
+    real,intent(in) :: beta
+    integer,intent(in) :: n, col
+    real(lanczos_kind),dimension(:,:),intent(inout) :: V
+    integer :: p, cb, lo, hi
+
+    do cb = 1, nBlocks( 2*n )
+        lo = (cb-1) * par_grain + 1
+        hi = min( cb * par_grain, 2*n )
+        !$omp task default(shared) firstprivate(lo, hi) private(p)
+        do p = lo, hi
+            V(p,col) = real( rt(p) / beta, lanczos_kind )
+        end do
+        !$omp end task
+    end do
+    !$omp taskwait
+    end subroutine lanczosStore
+
+    !>-----------------------------------------
+    !> rt = sum_i z(i) V(:,i) over the first nv columns of the Lanczos basis, in double precision
+    !>-----------------------------------------
+    subroutine lanczosCombine( V, z, nv, n, rt )
+    real(lanczos_kind),dimension(:,:),intent(in) :: V
+    real,dimension(:),intent(in) :: z
+    integer,intent(in) :: nv, n
+    real,dimension(:),intent(out) :: rt
+    integer :: p, i, cb, lo, hi
+
+    do cb = 1, nBlocks( 2*n )
+        lo = (cb-1) * par_grain + 1
+        hi = min( cb * par_grain, 2*n )
+        !$omp task default(shared) firstprivate(lo, hi) private(p, i)
+        do p = lo, hi
+            rt(p) = 0.0
+        end do
+        do i = 1, nv
+            do p = lo, hi
+                rt(p) = rt(p) + z(i) * V(p,i)
+            end do
+        end do
+        !$omp end task
+    end do
+    !$omp taskwait
+    end subroutine lanczosCombine
+
+    !>-----------------------------------------
+    !> Thick restart of a full Lanczos basis of nv vectors: its first k columns become the Ritz
+    !> vectors V Z(:,idx(1:k)), formed in place row by row, and column k+1 the next Lanczos
+    !> vector rt / beta.
+    !>-----------------------------------------
+    subroutine lanczosRestart( V, Z, idx, k, nv, n, rt, beta )
+    real(lanczos_kind),dimension(:,:),intent(inout) :: V
+    real,dimension(:,:),intent(in) :: Z
+    integer,dimension(:),intent(in) :: idx
+    integer,intent(in) :: k, nv, n
+    real,dimension(:),intent(in) :: rt
+    real,intent(in) :: beta
+    real,dimension(eig_basis) :: row
+    real :: s
+    integer :: p, i, q, cb, lo, hi
+
+    do cb = 1, nBlocks( 2*n )
+        lo = (cb-1) * par_grain + 1
+        hi = min( cb * par_grain, 2*n )
+        !$omp task default(shared) firstprivate(lo, hi) private(p, i, q, s, row)
+        do p = lo, hi
+            do q = 1, nv
+                row(q) = V(p,q)
+            end do
+            do i = 1, k
+                s = 0.0
+                do q = 1, nv
+                    s = s + row(q) * Z(q,idx(i))
+                end do
+                V(p,i) = real( s, lanczos_kind )
+            end do
+            V(p,k+1) = real( rt(p) / beta, lanczos_kind )
+        end do
+        !$omp end task
+    end do
+    !$omp taskwait
+    end subroutine lanczosRestart
 
     !>-----------------------------------------
     !> Hessian-vector product in field units at the state m, for a tangent displacement v,
@@ -638,29 +868,82 @@ module EnergyMinimizer
     !> covers a nonlinear (cubic) anisotropy, which a product with the field operator would not.
     !> g0 is the gradient at m, which the caller already has.
     !>-----------------------------------------
-    subroutine hessianProduct( heff, m, g0, v, n, Kv )
+    subroutine hessianProduct( heff, m, g0, v, n, Kv, m1, H1, w, vKv )
     procedure(heff_fct) :: heff
     real,dimension(:),intent(in) :: m, g0, v
     integer,intent(in) :: n
     real,dimension(:),intent(out) :: Kv
-    real,dimension(:),allocatable :: m1, H1, tq1
-    real :: eps, vmax, tqmax
+    real,dimension(:),intent(inout) :: m1, H1        !> Work arrays (3n): the displaced state and its field
+    real,dimension(:),intent(in) :: w                !> Weight of every vector in the inner product (n)
+    real,intent(out) :: vKv                          !> The weighted inner product of v and K v
+    real,dimension(:),allocatable :: part
+    real :: eps, vmax, tqmax, tqcmax, s, d
+    integer :: i, c, nb, lo, hi
 
-    vmax = sqrt( maxval( v(1:n)**2 + v(n+1:2*n)**2 + v(2*n+1:3*n)**2 ) )
+    nb = nBlocks( n )
+    allocate( part(nb) )
+    do c = 1, nb
+        lo = (c-1) * par_grain + 1
+        hi = min( c * par_grain, n )
+        !$omp task default(shared) firstprivate(c, lo, hi) private(i, s)
+        s = 0.0
+        do i = lo, hi
+            s = max( s, v(i)**2 + v(n+i)**2 + v(2*n+i)**2 )
+        end do
+        part(c) = s
+        !$omp end task
+    end do
+    !$omp taskwait
+    vmax = sqrt( maxval( part ) )
     if ( vmax .le. tiny(1.0) ) then
         Kv = 0.0
+        vKv = 0.0
+        deallocate( part )
         return
     endif
-    allocate( m1(3*n), H1(3*n), tq1(3*n) )
     eps = eig_step / vmax
-    m1 = m + eps * v
-    call normalizeVectors( m1, n )
+    !The displaced state, renormalised
+    do c = 1, nb
+        lo = (c-1) * par_grain + 1
+        hi = min( c * par_grain, n )
+        !$omp task default(shared) firstprivate(lo, hi) private(i, s)
+        do i = lo, hi
+            m1(i)     = m(i)     + eps * v(i)
+            m1(n+i)   = m(n+i)   + eps * v(n+i)
+            m1(2*n+i) = m(2*n+i) + eps * v(2*n+i)
+            s = sqrt( m1(i)**2 + m1(n+i)**2 + m1(2*n+i)**2 )
+            m1(i)     = m1(i) / s
+            m1(n+i)   = m1(n+i) / s
+            m1(2*n+i) = m1(2*n+i) / s
+        end do
+        !$omp end task
+    end do
+    !$omp taskwait
     call heff( m1, H1 )
-    !The gradient at m1 is written straight into Kv, which then becomes the difference quotient
-    call torqueAndGradient( m1, H1, n, tq1, Kv, tqmax )
-    Kv = ( Kv - g0 ) / eps
-    call projectTangent( m, Kv, n )
-    deallocate( m1, H1, tq1 )
+    !The gradient at m1 is written straight into Kv, which then becomes the difference quotient,
+    !projected onto the tangent space of m
+    call gradientPass( m1, H1, n, Kv, tqmax, tqcmax )
+    do c = 1, nb
+        lo = (c-1) * par_grain + 1
+        hi = min( c * par_grain, n )
+        !$omp task default(shared) firstprivate(c, lo, hi) private(i, s, d)
+        s = 0.0
+        do i = lo, hi
+            Kv(i)     = ( Kv(i)     - g0(i) ) / eps
+            Kv(n+i)   = ( Kv(n+i)   - g0(n+i) ) / eps
+            Kv(2*n+i) = ( Kv(2*n+i) - g0(2*n+i) ) / eps
+            d = m(i) * Kv(i) + m(n+i) * Kv(n+i) + m(2*n+i) * Kv(2*n+i)
+            Kv(i)     = Kv(i)     - d * m(i)
+            Kv(n+i)   = Kv(n+i)   - d * m(n+i)
+            Kv(2*n+i) = Kv(2*n+i) - d * m(2*n+i)
+            s = s + w(i) * ( v(i) * Kv(i) + v(n+i) * Kv(n+i) + v(2*n+i) * Kv(2*n+i) )
+        end do
+        part(c) = s
+        !$omp end task
+    end do
+    !$omp taskwait
+    vKv = sum( part )
+    deallocate( part )
     end subroutine hessianProduct
 
     !>-----------------------------------------
@@ -668,14 +951,21 @@ module EnergyMinimizer
     !> the Lanczos iteration with the matrix-free products of hessianProduct. K is self-adjoint in
     !> the inner product weighted with w_i = Ms_i V_i (mean 1), so the Lanczos vectors are
     !> orthonormalised in that product, with full reorthogonalisation. V holds the Lanczos vectors
-    !> in the tangent coordinates of each vector, 2n x maxit in lanczos_kind (see tangentPack). The
+    !> in the tangent coordinates of each vector, in lanczos_kind (see tangentPack). The
     !> eigenvalues are those of the energy Hessian divided by mu0 Ms_i V_i, in field units, and
     !> have the same signs: lambda > 0 means minimum, lambda < 0 saddle, with u the direction of
     !> steepest descent out of it. Converged when the residual beta_j |y_j| falls below
     !> eig_tol * H_scale or the Krylov space is exhausted; ok is false when maxit steps did not
     !> get there (lambda and u are then the best available Ritz pair).
+    !> The basis holds at most eig_basis vectors. When it is full and more steps are wanted, it is
+    !> restarted with the eig_keep lowest Ritz vectors (thick restart, Wu and Simon 2000): these
+    !> and the next Lanczos vector span a space in which the projected Hessian is the diagonal of
+    !> the kept Ritz values bordered by one row and column, and the iteration continues from
+    !> there. A check that needs no more than eig_basis steps is not affected.
+    !> r, Kv, m1 and H1 are work arrays of 3n the caller lends.
     !>-----------------------------------------
-    subroutine lowestEigenpair( heff, m, g0, n, w, H_scale, eig_tol, maxit, minit, admix, lambda, u, n_iter, ok, callback )
+    subroutine lowestEigenpair( heff, m, g0, n, w, H_scale, eig_tol, maxit, minit, admix, lambda, u, n_iter, ok, callback, &
+                                r, Kv, m1, H1 )
     procedure(heff_fct) :: heff
     real,dimension(:),intent(in) :: m, g0, w
     integer,intent(in) :: n, maxit, minit   !> minit: fewest steps before the convergence test is trusted
@@ -685,18 +975,21 @@ module EnergyMinimizer
     integer,intent(out) :: n_iter
     logical,intent(out) :: ok
     procedure(callback_fct), pointer :: callback
+    real,dimension(:),intent(inout) :: r, Kv, m1, H1
     character*(256) :: prog_str
 
-    real(lanczos_kind),dimension(:,:),allocatable :: V   !> Lanczos vectors in tangent coordinates (2n x maxit)
-    real,dimension(:,:),allocatable :: T, Z
-    real,dimension(:),allocatable :: r, Kv, rt, ev, alpha, beta
-    real :: nrm, resid, c, lambda_prev
-    integer :: j, i, jmin
+    real(lanczos_kind),dimension(:,:),allocatable :: V   !> Lanczos vectors in tangent coordinates (2n x nb)
+    real,dimension(:,:),allocatable :: T, Tw, Z
+    real,dimension(:),allocatable :: rt, ev
+    integer,dimension(:),allocatable :: idx
+    real :: nrm, resid, c, c_next, c_prev, lambda_prev, alpha, beta
+    integer :: j, jb, i, p, q, jmin, nb, n_kept, k, i_prev
 
     !r: the start vector, then the current Lanczos vector in 3n; rt: the new one in tangent coordinates
-    allocate( V(2*n, maxit), r(3*n), Kv(3*n), rt(2*n), alpha(maxit), beta(maxit) )
-    alpha = 0.0
-    beta = 0.0
+    !T: the Hessian projected on the basis (tridiagonal until a restart)
+    nb = max( 2, min( maxit, eig_basis ) )
+    allocate( V(2*n, nb), rt(2*n), T(nb,nb) )
+    T = 0.0
     ok = .false.
     lambda = 0.0
     n_iter = 0
@@ -722,45 +1015,48 @@ module EnergyMinimizer
     u = 0.0
     lambda_prev = huge(1.0)
     if ( nrm .le. tiny(1.0) ) then
-        deallocate( V, r, Kv, rt, alpha, beta )
+        deallocate( V, rt, T )
         return
     endif
     call tangentPack( m, r, n, rt )
-    V(:,1) = real( rt / nrm, lanczos_kind )
+    call lanczosStore( rt, nrm, n, V, 1 )
 
+    jb = 1       !Column of the current Lanczos vector
+    n_kept = 0   !Ritz vectors the last restart kept in the columns before it
     do j = 1, maxit
         !The product is taken with the stored vector itself, so that alpha and the recurrence refer
         !to exactly the vector the basis holds
-        call tangentUnpack( m, real( V(:,j), kind(r) ), n, r )
-        call hessianProduct( heff, m, g0, r, n, Kv )
-        alpha(j) = wdot( r, Kv )
-        !Packing drops the normal component, i.e. it is also the projection onto the tangent space
-        call tangentPack( m, Kv, n, rt )
-        rt = rt - alpha(j) * V(:,j)
-        if ( j .gt. 1 ) rt = rt - beta(j-1) * V(:,j-1)
-        do i = 1, j
-            c = wdotT( V(:,i), rt )
-            rt = rt - c * V(:,i)
+        call tangentUnpackStored( m, V(:,jb), n, r )
+        call hessianProduct( heff, m, g0, r, n, Kv, m1, H1, w, alpha )
+        T(jb,jb) = alpha
+        !The new vector in tangent coordinates (packing drops the normal component, i.e. it is
+        !also the projection onto the tangent space) less the three-term recurrence; right after
+        !a restart it couples to every kept Ritz vector instead, which the reorthogonalisation
+        !takes out. Then Gram-Schmidt against the whole basis: each pass subtracts the
+        !component along one vector and forms the product with the next (see lanczosSweep).
+        i_prev = 0
+        c_prev = 0.0
+        if ( jb .gt. n_kept + 1 ) then
+            i_prev = jb - 1
+            c_prev = T(jb-1,jb)
+        endif
+        call lanczosSweep( m, Kv, w, n, V, rt, .true., jb, alpha, i_prev, c_prev, 1, c )
+        do i = 1, jb
+            call lanczosSweep( m, Kv, w, n, V, rt, .false., i, c, 0, 0.0, merge( i+1, 0, i .lt. jb ), c_next )
+            c = c_next
         end do
-        beta(j) = sqrt( wdotTT( rt, rt ) )
+        beta = sqrt( c )
 
-        !Lowest eigenpair of the tridiagonal T_j
-        allocate( T(j,j), Z(j,j), ev(j) )
-        T = 0.0
-        do i = 1, j
-            T(i,i) = alpha(i)
-            if ( i .lt. j ) then
-                T(i,i+1) = beta(i)
-                T(i+1,i) = beta(i)
-            endif
-        end do
-        call jacobiEigen( T, j, ev, Z )
+        !Lowest eigenpair of the projected Hessian
+        allocate( Tw(jb,jb), Z(jb,jb), ev(jb) )
+        Tw = T(1:jb,1:jb)
+        call jacobiEigen( Tw, jb, ev, Z )
         jmin = minloc( ev, 1 )
         lambda = ev(jmin)
-        resid = beta(j) * abs( Z(j,jmin) )
+        resid = beta * abs( Z(jb,jmin) )
         n_iter = j
         if ( eig_debug ) then
-            write(prog_str,'(A,I4,A,ES12.4,A,ES12.4,A,ES12.4)') 'Lanczos ', j, ' lambda/H ', lambda / H_scale, ' resid/H ', resid / H_scale, ' beta/H ', beta(j) / H_scale
+            write(prog_str,'(A,I4,A,ES12.4,A,ES12.4,A,ES12.4)') 'Lanczos ', j, ' lambda/H ', lambda / H_scale, ' resid/H ', resid / H_scale, ' beta/H ', beta / H_scale
             call callback( trim(prog_str), -1 )
         endif
         !Bauer-Fike: the true eigenvalue lies within resid of the Ritz value, so this bounds the
@@ -771,22 +1067,48 @@ module EnergyMinimizer
         !higher mode is not accepted on its own residual.
         if ( ( j .ge. minit .and. resid .lt. eig_tol * max( abs(lambda), 1.0e-2 * H_scale ) .and. &
                lambda_prev - lambda .lt. eig_tol * max( abs(lambda), 1.0e-2 * H_scale ) ) .or. &
-             beta(j) .le. 1.0e-12 * max( H_scale, abs(lambda) ) ) ok = .true.
+             beta .le. 1.0e-12 * max( H_scale, abs(lambda) ) ) ok = .true.
         lambda_prev = lambda
         if ( ok .or. j .eq. maxit ) then
             !Ritz vector of the lowest eigenvalue, summed in tangent coordinates in double precision
-            rt = 0.0
-            do i = 1, j
-                rt = rt + Z(i,jmin) * V(:,i)
-            end do
+            call lanczosCombine( V, Z(:,jmin), jb, n, rt )
             call tangentUnpack( m, rt, n, u )
-            deallocate( T, Z, ev )
+            deallocate( Tw, Z, ev )
             exit
         endif
-        deallocate( T, Z, ev )
-        V(:,j+1) = real( rt / beta(j), lanczos_kind )
+        if ( jb .lt. nb ) then
+            T(jb,jb+1) = beta
+            T(jb+1,jb) = beta
+            call lanczosStore( rt, beta, n, V, jb+1 )
+            jb = jb + 1
+        else
+            !The basis is full: keep the k lowest Ritz vectors, formed in place row by row, and
+            !put the next Lanczos vector after them
+            k = max( 1, min( eig_keep, nb - 1 ) )
+            allocate( idx(nb) )
+            do i = 1, nb
+                idx(i) = i
+            end do
+            do i = 1, k
+                q = i - 1 + minloc( ev(idx(i:nb)), 1 )
+                p = idx(i)
+                idx(i) = idx(q)
+                idx(q) = p
+            end do
+            call lanczosRestart( V, Z, idx, k, nb, n, rt, beta )
+            T = 0.0
+            do i = 1, k
+                T(i,i) = ev(idx(i))
+                T(i,k+1) = beta * Z(nb,idx(i))
+                T(k+1,i) = T(i,k+1)
+            end do
+            deallocate( idx )
+            n_kept = k
+            jb = k + 1
+        endif
+        deallocate( Tw, Z, ev )
     end do
-    deallocate( V, r, Kv, rt, alpha, beta )
+    deallocate( V, rt, T )
 
     contains
 
@@ -795,20 +1117,6 @@ module EnergyMinimizer
         real,dimension(:),intent(in) :: a, b
         wdot = sum( w * ( a(1:n) * b(1:n) + a(n+1:2*n) * b(n+1:2*n) + a(2*n+1:3*n) * b(2*n+1:3*n) ) )
         end function wdot
-
-        !> The same in tangent coordinates (the tangent basis of each vector is orthonormal), for a
-        !> stored Lanczos vector a and a vector b in double precision
-        real function wdotT( a, b )
-        real(lanczos_kind),dimension(:),intent(in) :: a
-        real,dimension(:),intent(in) :: b
-        wdotT = sum( w * ( a(1:n) * b(1:n) + a(n+1:2*n) * b(n+1:2*n) ) )
-        end function wdotT
-
-        !> The same for two vectors in double precision
-        real function wdotTT( a, b )
-        real,dimension(:),intent(in) :: a, b
-        wdotTT = sum( w * ( a(1:n) * b(1:n) + a(n+1:2*n) * b(n+1:2*n) ) )
-        end function wdotTT
 
     end subroutine lowestEigenpair
 
@@ -904,53 +1212,93 @@ module EnergyMinimizer
     end subroutine perturb
 
     !>-----------------------------------------
-    !> Torque tq = m x H and descent direction g = m x tq = m x (m x H) of every vector, both in the
-    !> (3n) layout of m. tq_max is the largest |tq_i|.
+    !> One pass over the state after a field evaluation: the descent direction g = m x (m x H) of
+    !> every vector in the (3n) layout of m, the largest torque tq_max = max |m_i x H_i| and the
+    !> largest rotation rate of a step, tqc_max = max pc(i) |m_i x H_i| with the diagonal
+    !> preconditioner pc (equal to tq_max without one).
+    !> With m_prev and g_prev, the state and the gradient of the previous iterate, the pass also
+    !> returns the inner products of the Barzilai-Borwein step lengths, ss = |s|^2, sy = s.y and
+    !> yy = |y|^2 with s = m - m_prev and y = g - g_prev; with pc they are taken in its metric,
+    !> ss = s.C^-1 s and yy = y.C y. The arrays are several times larger than the caches, so the
+    !> cost of the minimizer's own work is the number of passes over them, and this is the only
+    !> one per iteration besides the step itself.
     !>-----------------------------------------
-    subroutine torqueAndGradient( m, H, n, tq, g, tq_max )
+    subroutine gradientPass( m, H, n, g, tq_max, tqc_max, pc, m_prev, g_prev, ss, sy, yy )
     real,dimension(:),intent(in) :: m, H
     integer,intent(in) :: n
-    real,dimension(:),intent(out) :: tq, g
-    real,intent(out) :: tq_max
+    real,dimension(:),intent(out) :: g
+    real,intent(out) :: tq_max, tqc_max
+    real,dimension(:),intent(in),optional :: pc, m_prev, g_prev
+    real,intent(out),optional :: ss, sy, yy
     integer :: i, c, nb, lo, hi
-    real :: tx, ty, tz
-    real,dimension(:),allocatable :: t2max
+    real :: tx, ty, tz, gx, gy, gz, t2, w, sx, s_y, sz, yx, y_y, yz
+    real,dimension(:,:),allocatable :: part
+    logical :: has_pc, has_prev
 
+    has_pc = present( pc )
+    has_prev = present( m_prev )
     nb = nBlocks( n )
-    allocate( t2max(nb) )
+    allocate( part(5,nb) )
     do c = 1, nb
         lo = (c-1) * par_grain + 1
         hi = min( c * par_grain, n )
-        !$omp task default(shared) firstprivate(c, lo, hi) private(i, tx, ty, tz)
-        t2max(c) = 0.0
+        !$omp task default(shared) firstprivate(c, lo, hi) private(i, tx, ty, tz, gx, gy, gz, t2, w, sx, s_y, sz, yx, y_y, yz)
+        part(:,c) = 0.0
+        w = 1.0
         do i = lo, hi
             tx = m(n+i) * H(2*n+i) - m(2*n+i) * H(n+i)
             ty = m(2*n+i) * H(i) - m(i) * H(2*n+i)
             tz = m(i) * H(n+i) - m(n+i) * H(i)
-            tq(i) = tx
-            tq(n+i) = ty
-            tq(2*n+i) = tz
-            g(i)     = m(n+i) * tz - m(2*n+i) * ty
-            g(n+i)   = m(2*n+i) * tx - m(i) * tz
-            g(2*n+i) = m(i) * ty - m(n+i) * tx
-            t2max(c) = max( t2max(c), tx**2 + ty**2 + tz**2 )
+            gx = m(n+i) * tz - m(2*n+i) * ty
+            gy = m(2*n+i) * tx - m(i) * tz
+            gz = m(i) * ty - m(n+i) * tx
+            g(i)     = gx
+            g(n+i)   = gy
+            g(2*n+i) = gz
+            t2 = tx**2 + ty**2 + tz**2
+            part(1,c) = max( part(1,c), t2 )
+            if ( has_pc ) then
+                w = pc(i)
+                part(2,c) = max( part(2,c), w**2 * t2 )
+            endif
+            if ( has_prev ) then
+                sx  = m(i)     - m_prev(i)
+                s_y = m(n+i)   - m_prev(n+i)
+                sz  = m(2*n+i) - m_prev(2*n+i)
+                yx  = gx - g_prev(i)
+                y_y = gy - g_prev(n+i)
+                yz  = gz - g_prev(2*n+i)
+                part(3,c) = part(3,c) + ( sx * sx + s_y * s_y + sz * sz ) / w
+                part(4,c) = part(4,c) + sx * yx + s_y * y_y + sz * yz
+                part(5,c) = part(5,c) + ( yx * yx + y_y * y_y + yz * yz ) * w
+            endif
         end do
         !$omp end task
     end do
     !$omp taskwait
-    tq_max = sqrt( maxval( t2max ) )
-    deallocate( t2max )
-    end subroutine torqueAndGradient
+    tq_max = sqrt( maxval( part(1,:) ) )
+    if ( has_pc ) then
+        tqc_max = sqrt( maxval( part(2,:) ) )
+    else
+        tqc_max = tq_max
+    endif
+    if ( present(ss) ) ss = sum( part(3,:) )
+    if ( present(sy) ) sy = sum( part(4,:) )
+    if ( present(yy) ) yy = sum( part(5,:) )
+    deallocate( part )
+    end subroutine gradientPass
 
     !>-----------------------------------------
     !> The sphere-preserving descent step
-    !>     m1 = ( (1 - tau^2 |tq|^2 / 4) m0 - tau g ) / (1 + tau^2 |tq|^2 / 4),   tq = m0 x H,  g = m0 x tq,
-    !> which is the exact solution of the midpoint rule m1 = m0 - (tau/2) (m0 + m1) x tq. Every vector is
-    !> rotated about its own torque axis by the angle 2 atan(tau |tq|/2), so |m1| = |m0| to rounding.
+    !>     m1 = ( (1 - tau^2 |g|^2 / 4) m0 - tau g ) / (1 + tau^2 |g|^2 / 4),   g = m0 x (m0 x H),
+    !> which is the exact solution of the midpoint rule m1 = m0 - (tau/2) (m0 + m1) x tq with the
+    !> torque tq = m0 x H: |g| = |tq| for a unit m0, so the torque itself is not needed. Every vector
+    !> is rotated about its own torque axis by the angle 2 atan(tau |tq|/2), and |m1| = |m0| to
+    !> rounding because g is perpendicular to m0.
     !> With the diagonal preconditioner pc (n), vector i takes the step tau * pc(i) instead.
     !>-----------------------------------------
-    subroutine cayleyUpdate( m0, tq, g, tau, n, m1, pc )
-    real,dimension(:),intent(in) :: m0, tq, g
+    subroutine cayleyUpdate( m0, g, tau, n, m1, pc )
+    real,dimension(:),intent(in) :: m0, g
     real,intent(in) :: tau
     integer,intent(in) :: n
     real,dimension(:),intent(out) :: m1
@@ -967,7 +1315,7 @@ module EnergyMinimizer
         do i = lo, hi
             ti = tau
             if ( has_pc ) ti = tau * pc(i)
-            q = 0.25 * ti**2 * ( tq(i)**2 + tq(n+i)**2 + tq(2*n+i)**2 )
+            q = 0.25 * ti**2 * ( g(i)**2 + g(n+i)**2 + g(2*n+i)**2 )
             denom = 1.0 / ( 1.0 + q )
             m1(i)     = ( (1.0 - q) * m0(i)     - ti * g(i) )     * denom
             m1(n+i)   = ( (1.0 - q) * m0(n+i)   - ti * g(n+i) )   * denom
@@ -979,82 +1327,68 @@ module EnergyMinimizer
     end subroutine cayleyUpdate
 
     !>-----------------------------------------
-    !> The largest rotation rate of a step: max_i pc(i) |tq_i| with the preconditioner pc, the
-    !> largest torque max_i |tq_i| without it
+    !> dst = src, in blocks
     !>-----------------------------------------
-    real function stepTorqueMax( tq, n, pc )
-    real,dimension(:),intent(in) :: tq
-    integer,intent(in) :: n
-    real,dimension(:),intent(in),optional :: pc
-    if ( present(pc) ) then
-        stepTorqueMax = sqrt( maxval( pc**2 * ( tq(1:n)**2 + tq(n+1:2*n)**2 + tq(2*n+1:3*n)**2 ) ) )
-    else
-        stepTorqueMax = sqrt( maxval( tq(1:n)**2 + tq(n+1:2*n)**2 + tq(2*n+1:3*n)**2 ) )
-    endif
-    end function stepTorqueMax
-
-    !>-----------------------------------------
-    !> dst = src for the three (3n) iterates of a descent step at once
-    !>-----------------------------------------
-    subroutine copyState( m, g, tq, m_prev, g_prev, tq_prev )
-    real,dimension(:),intent(in) :: m, g, tq
-    real,dimension(:),intent(out) :: m_prev, g_prev, tq_prev
+    subroutine copyVector( src, dst )
+    real,dimension(:),intent(in) :: src
+    real,dimension(:),intent(inout) :: dst
     integer :: i, c, lo, hi
 
-    do c = 1, nBlocks( size(m) )
+    do c = 1, nBlocks( size(src) )
         lo = (c-1) * par_grain + 1
-        hi = min( c * par_grain, size(m) )
+        hi = min( c * par_grain, size(src) )
         !$omp task default(shared) firstprivate(lo, hi) private(i)
         do i = lo, hi
-            m_prev(i) = m(i)
-            g_prev(i) = g(i)
-            tq_prev(i) = tq(i)
+            dst(i) = src(i)
         end do
         !$omp end task
     end do
     !$omp taskwait
-    end subroutine copyState
+    end subroutine copyVector
 
     !>-----------------------------------------
-    !> The inner products of the Barzilai-Borwein step lengths, ss = |s|^2, sy = s.y and yy = |y|^2
-    !> with s = m - m_prev and y = g - g_prev, in one pass. With the diagonal preconditioner pc (n, one
-    !> entry per vector of the 3n layout) they are taken in its metric: ss = s.C^-1 s, yy = y.C y.
+    !> The mean of the n vectors of the state x (3n layout), weighted with w (n, taken to sum to
+    !> one) when it is given and plain otherwise. Summed per block and then over the blocks.
     !>-----------------------------------------
-    subroutine stepProducts( m, m_prev, g, g_prev, ss, sy, yy, pc )
-    real,dimension(:),intent(in) :: m, m_prev, g, g_prev
-    real,intent(out) :: ss, sy, yy
-    real,dimension(:),intent(in),optional :: pc
-    integer :: i, c, nb, lo, hi, nv
-    real :: s, y, w
+    subroutine stateMean( x, n, mean, w )
+    real,dimension(:),intent(in) :: x
+    integer,intent(in) :: n
+    real,dimension(3),intent(out) :: mean
+    real,dimension(:),intent(in),optional :: w
     real,dimension(:,:),allocatable :: part
-    logical :: has_pc
+    integer :: i, c, nb, lo, hi
+    logical :: has_w
 
-    has_pc = present( pc )
-    nv = size(m) / 3
-    nb = nBlocks( size(m) )
+    has_w = present( w )
+    nb = nBlocks( n )
     allocate( part(3,nb) )
     do c = 1, nb
         lo = (c-1) * par_grain + 1
-        hi = min( c * par_grain, size(m) )
-        !$omp task default(shared) firstprivate(c, lo, hi) private(i, s, y, w)
+        hi = min( c * par_grain, n )
+        !$omp task default(shared) firstprivate(c, lo, hi) private(i)
         part(:,c) = 0.0
-        do i = lo, hi
-            s = m(i) - m_prev(i)
-            y = g(i) - g_prev(i)
-            w = 1.0
-            if ( has_pc ) w = pc( mod(i-1, nv) + 1 )
-            part(1,c) = part(1,c) + s * s / w
-            part(2,c) = part(2,c) + s * y
-            part(3,c) = part(3,c) + y * y * w
-        end do
+        if ( has_w ) then
+            do i = lo, hi
+                part(1,c) = part(1,c) + w(i) * x(i)
+                part(2,c) = part(2,c) + w(i) * x(n+i)
+                part(3,c) = part(3,c) + w(i) * x(2*n+i)
+            end do
+        else
+            do i = lo, hi
+                part(1,c) = part(1,c) + x(i)
+                part(2,c) = part(2,c) + x(n+i)
+                part(3,c) = part(3,c) + x(2*n+i)
+            end do
+        endif
         !$omp end task
     end do
     !$omp taskwait
-    ss = sum( part(1,:) )
-    sy = sum( part(2,:) )
-    yy = sum( part(3,:) )
+    mean(1) = sum( part(1,:) )
+    mean(2) = sum( part(2,:) )
+    mean(3) = sum( part(3,:) )
+    if ( .not. has_w ) mean = mean / real(n)
     deallocate( part )
-    end subroutine stepProducts
+    end subroutine stateMean
 
     !> Number of blocks of par_grain entries that n entries are split into
     pure integer function nBlocks( n )

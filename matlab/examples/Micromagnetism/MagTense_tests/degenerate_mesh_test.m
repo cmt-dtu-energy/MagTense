@@ -117,6 +117,7 @@ function vals = exchange_values(g, method, use_CUDA)
 % The values of the exchange matrix MagTense builds for the grid g (A0 uniform).
 N = size(g.cen, 1);
 problem = DefaultMicroMagProblem(N, 1, 1);
+problem = problem.setReturnExchangeMatrix(true);   % the test reads GridInfo.ExchMat_*
 if strcmp(g.type, 'tet')
     problem = problem.setMicroMagGridTetrahedron(g.nodes, g.ele);
     problem.grid_L = max(g.nodes, [], 1) - min(g.nodes, [], 1);

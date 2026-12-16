@@ -17,6 +17,12 @@
 // The arithmetic is FP32, as for the other demag paths on the GPU (Mx_s and HmX of the solver are
 // single precision), which is what mumax3 uses for the same convolution.
 //
+// A voxelised solid (cells on a lattice that fill only part of their bounding box, see
+// findVoxelLattice in DemagConvolution.f90) is the box with M = 0 on the empty sites. Its cells
+// come with their box index, uploaded once (cellBox, 4 bytes per cell); pad then becomes a zeroing
+// of the padded grid and a scatter of the cells, and unpad a gather. M, H and Ms hold one entry per
+// cell, not per box site.
+//
 // Arrays are in the MagTense order ind = i + n1*( j + n2*k ), x fastest. For cuFFT this is a
 // row-major array with the dimensions reversed, so the halved dimension of the real-to-complex
 // transform is the fastest axis that has more than one cell. Axes with L = 1 are left out of the
@@ -43,11 +49,12 @@ struct DemagConvGpu {
     int n[3] = {0, 0, 0};       // cells along x, y, z
     int L[3] = {0, 0, 0};       // padded cells along x, y, z
     int Lc[3] = {0, 0, 0};      // size of the half spectrum along x, y, z
-    size_t ncell = 0;           // n1*n2*n3
+    size_t ncell = 0;           // cells: n1*n2*n3, or the number of entries of cellBox
     size_t nreal = 0;           // L1*L2*L3
     size_t ncplx = 0;           // Lc1*Lc2*Lc3
     float *K[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr}; // xx, xy, xz, yy, yz, zz; ncplx each
     int kernelsSet = 0;         // bit c-1 is set when component c has been uploaded
+    int *cellBox = nullptr;     // box index (from 0) of every cell of a voxelised solid; null for the whole box
     float *Ms = nullptr;        // ncell
     float *M = nullptr;         // [mx; my; mz], 3*ncell
     float *H = nullptr;         // [hx; hy; hz], 3*ncell
@@ -114,6 +121,43 @@ __global__ void padMul( int n1, int n2, int n3, int L1, int L2, size_t ncell, si
     R[p] = rx;
     R[nreal + p] = ry;
     R[2 * nreal + p] = rz;
+}
+
+// Index in the padded grid of the box site b (from 0, x fastest)
+__device__ __forceinline__ size_t paddedIndex( int b, int n1, int n2, int L1, int L2 )
+{
+    const int i = b % n1;
+    const int q = b / n1;
+    const int j = q % n2;
+    const int k = q / n2;
+    return i + (size_t)L1 * ( j + (size_t)L2 * k );
+}
+
+// R = Ms * M on the sites of the cells of a voxelised solid, for the three components. R must be
+// zero beforehand. One thread per cell.
+__global__ void scatterMul( int n1, int n2, int L1, int L2, size_t ncell, size_t nreal,
+                            const int* __restrict__ cellBox, const float* __restrict__ Ms,
+                            const float* __restrict__ M, float* __restrict__ R )
+{
+    const size_t s = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if ( s >= ncell ) return;
+    const size_t p = paddedIndex( cellBox[s], n1, n2, L1, L2 );
+    const float ms = Ms[s];
+    R[p] = ms * M[s];
+    R[nreal + p] = ms * M[ncell + s];
+    R[2 * nreal + p] = ms * M[2 * ncell + s];
+}
+
+// H = R on the sites of the cells of a voxelised solid. One thread per cell.
+__global__ void gather( int n1, int n2, int L1, int L2, size_t ncell, size_t nreal,
+                        const int* __restrict__ cellBox, const float* __restrict__ R, float* __restrict__ H )
+{
+    const size_t s = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if ( s >= ncell ) return;
+    const size_t p = paddedIndex( cellBox[s], n1, n2, L1, L2 );
+    H[s] = R[p];
+    H[ncell + s] = R[nreal + p];
+    H[2 * ncell + s] = R[2 * nreal + p];
 }
 
 // C = K C with the symmetric real 3x3 kernel, for every point of the half spectrum
@@ -192,6 +236,7 @@ void cu_demagconv_destroy()
     if ( g_conv.fwMade ) cufftDestroy( g_conv.fw );
     if ( g_conv.bwMade ) cufftDestroy( g_conv.bw );
     for ( int c = 0; c < 6; ++c ) cudaFree( g_conv.K[c] );
+    cudaFree( g_conv.cellBox );
     cudaFree( g_conv.Ms );
     cudaFree( g_conv.M );
     cudaFree( g_conv.H );
@@ -203,12 +248,16 @@ void cu_demagconv_destroy()
 }
 
 // Allocates the device arrays and makes the FFT plans.
-// n and L are the number of cells and of padded cells along x, y and z, Ms the saturation
-// magnetization of every cell. On return Lc holds the size of the half spectrum along x, y and z,
-// which is the layout cu_demagconv_set_kernel expects, and bytes the device memory held.
+// n and L are the number of cells and of padded cells along x, y and z (of the bounding box for a
+// voxelised solid). nmap is 0 when the cells are the whole box; otherwise it is the number of
+// cells and cellBox holds their box indices, counted from 0 (cellBox is not read when nmap is 0).
+// Ms is the saturation magnetization of every cell. On return Lc holds the size of the half
+// spectrum along x, y and z, which is the layout cu_demagconv_set_kernel expects, and bytes the
+// device memory held.
 // Returns 0 on success, 1 when disabled by MAGTENSE_DEMAGCONV_GPU=0 and -1 on an error, in which
 // case nothing stays allocated and the caller uses the CPU.
-int cu_demagconv_init( const int* n, const int* L, const float* Ms, int* Lc, double* bytes )
+int cu_demagconv_init( const int* n, const int* L, const int* nmap, const int* cellBox, const float* Ms,
+                       int* Lc, double* bytes )
 {
     const char* env = getenv( "MAGTENSE_DEMAGCONV_GPU" );
     if ( env && strcmp( env, "0" ) == 0 ) return 1;
@@ -230,13 +279,20 @@ int cu_demagconv_init( const int* n, const int* L, const float* Ms, int* Lc, dou
     }
     // a single cell has nothing to transform
     if ( !halved ) return -1;
-    g_conv.ncell = (size_t)n[0] * n[1] * n[2];
+    const size_t nbox = (size_t)n[0] * n[1] * n[2];
+    if ( *nmap < 0 || (size_t)*nmap > nbox ) return -1;
+    g_conv.ncell = *nmap > 0 ? (size_t)*nmap : nbox;
     g_conv.nreal = (size_t)L[0] * L[1] * L[2];
     g_conv.ncplx = (size_t)g_conv.Lc[0] * g_conv.Lc[1] * g_conv.Lc[2];
 
     size_t wsFw = 0, wsBw = 0;
     bool ok = check( cudaStreamCreateWithFlags( &g_conv.stream, cudaStreamNonBlocking ), "cudaStreamCreate" );
     for ( int c = 0; c < 6 && ok; ++c ) ok = devAlloc( &g_conv.K[c], g_conv.ncplx, "cudaMalloc kernel" );
+    if ( *nmap > 0 ) {
+        ok = ok && devAlloc( &g_conv.cellBox, g_conv.ncell, "cudaMalloc cell map" )
+            && check( cudaMemcpy( g_conv.cellBox, cellBox, g_conv.ncell * sizeof(int), cudaMemcpyHostToDevice ),
+                      "copy cell map" );
+    }
     ok = ok && devAlloc( &g_conv.Ms, g_conv.ncell, "cudaMalloc Ms" )
         && devAlloc( &g_conv.M, 3 * g_conv.ncell, "cudaMalloc M" )
         && devAlloc( &g_conv.H, 3 * g_conv.ncell, "cudaMalloc H" )
@@ -294,8 +350,16 @@ int cu_demagconv_apply( const float* Mx, const float* My, const float* Mz, float
         t1 = now();
     }
 
-    padMul<<< blocksFor( g_conv.nreal, block ), block, 0, s >>>( g_conv.n[0], g_conv.n[1], g_conv.n[2],
-        g_conv.L[0], g_conv.L[1], nc, g_conv.nreal, g_conv.Ms, g_conv.M, g_conv.R );
+    if ( g_conv.cellBox ) {
+        // A voxelised solid: zero the padded grid, then put the cells on their sites
+        if ( !check( cudaMemsetAsync( g_conv.R, 0, 3 * g_conv.nreal * sizeof(float), s ), "zero padded grid" ) )
+            return -1;
+        scatterMul<<< blocksFor( nc, block ), block, 0, s >>>( g_conv.n[0], g_conv.n[1], g_conv.L[0], g_conv.L[1],
+            nc, g_conv.nreal, g_conv.cellBox, g_conv.Ms, g_conv.M, g_conv.R );
+    } else {
+        padMul<<< blocksFor( g_conv.nreal, block ), block, 0, s >>>( g_conv.n[0], g_conv.n[1], g_conv.n[2],
+            g_conv.L[0], g_conv.L[1], nc, g_conv.nreal, g_conv.Ms, g_conv.M, g_conv.R );
+    }
     // A launch failure (e.g. no kernel image for the device) is reported here and not by the
     // synchronization below
     if ( !check( cudaGetLastError(), "pad kernel launch" ) ) return -1;
@@ -308,8 +372,13 @@ int cu_demagconv_apply( const float* Mx, const float* My, const float* Mz, float
 
     if ( !checkFft( cufftExecC2R( g_conv.bw, g_conv.C, g_conv.R ), "backward FFT" ) ) return -1;
 
-    unpad<<< blocksFor( nc, block ), block, 0, s >>>( g_conv.n[0], g_conv.n[1], g_conv.L[0], g_conv.L[1],
-        nc, g_conv.nreal, g_conv.R, g_conv.H );
+    if ( g_conv.cellBox ) {
+        gather<<< blocksFor( nc, block ), block, 0, s >>>( g_conv.n[0], g_conv.n[1], g_conv.L[0], g_conv.L[1],
+            nc, g_conv.nreal, g_conv.cellBox, g_conv.R, g_conv.H );
+    } else {
+        unpad<<< blocksFor( nc, block ), block, 0, s >>>( g_conv.n[0], g_conv.n[1], g_conv.L[0], g_conv.L[1],
+            nc, g_conv.nreal, g_conv.R, g_conv.H );
+    }
     if ( !check( cudaGetLastError(), "unpad kernel launch" ) ) return -1;
     if ( g_conv.timing ) {
         cudaStreamSynchronize( s );

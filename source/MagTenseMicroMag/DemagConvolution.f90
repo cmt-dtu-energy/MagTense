@@ -27,6 +27,14 @@ module DemagConvolution
     ! Mx, My, Mz are the magnetization in A/m (i.e. Ms*m) and Hx, Hy, Hz the field in A/m, both
     ! stored as vectors of length nx*ny*nz in the MagTense order ind = i + (j-1)*nx + (k-1)*nx*ny.
     ! The tensor has the MagTense sign, H = N M, so a uniformly magnetized cube gives H = -M/3.
+    !
+    ! Voxelised solids. The cells need not fill the box: equal, axis-aligned boxes whose centres lie
+    ! on one regular lattice (a grid of unstructured prisms cut from a uniform grid, see
+    ! findVoxelLattice) are the cells of their bounding box with the empty ones left out. Their
+    ! field is the convolution over the box with M = 0 in the empty cells, so the plan takes the
+    ! box index of every cell (cellBox in initDemagConvolution): M is scattered into the box, and
+    ! H gathered back from it. Mx, ..., Hz then hold one entry per cell, in the order of the cells.
+    ! Without cellBox the cells are the whole box, as on a uniform grid.
 
     use iso_fortran_env, only: real64
     use MKL_DFTI
@@ -42,6 +50,7 @@ module DemagConvolution
     public :: demagConvolutionKernelComponent
     public :: applyDemagConvolution
     public :: freeDemagConvolution
+    public :: findVoxelLattice
 
     ! Everything that stays fixed during a simulation: sizes, the transformed kernel and the FFT handle
     type DemagConvolutionPlan
@@ -49,6 +58,7 @@ module DemagConvolution
         integer :: L(3) ! Padded number of cells along x, y and z
         real(real64) :: dims(3) ! Cell size along x, y and z
         real(real64) :: Rasym   ! Distance from which the kernel is the asymptotic expansion (m); huge() for Newell everywhere
+        integer,allocatable,dimension(:) :: cellBox ! Box index (MagTense order, from 1) of every cell; not allocated when the cells are the whole box
         complex(real64),allocatable,dimension(:) :: Kxx, Kxy, Kxz, Kyy, Kyz, Kzz ! FFT of the six tensor components on the padded grid
         type(DFTI_DESCRIPTOR),pointer :: fft => null() ! MKL handle for the 3D FFT of size L
     end type DemagConvolutionPlan
@@ -69,17 +79,21 @@ module DemagConvolution
     ! @param[in] buildKernel, optional, default true: false leaves the kernel to be built later,
     !            with buildDemagConvolutionKernel or one component at a time with
     !            demagConvolutionKernelComponent
+    ! @param[in] cellBox, optional: the box index (i + (j-1)*nx + (k-1)*nx*ny) of every cell, when
+    !            the cells are only some of the box (a voxelised solid, see findVoxelLattice)
     !-----------------------------------------
-    subroutine initDemagConvolution( plan, n, dims, buildKernel )
+    subroutine initDemagConvolution( plan, n, dims, buildKernel, cellBox )
     type(DemagConvolutionPlan),intent(out) :: plan
     integer,intent(in),dimension(3) :: n
     real(real64),intent(in),dimension(3) :: dims
     logical,intent(in),optional :: buildKernel
+    integer,intent(in),dimension(:),optional :: cellBox
     integer :: i, status
 
         plan%n = n ! Store grid dimensions
         plan%dims = dims
         plan%Rasym = asymptoticRadius( dims )
+        if ( present(cellBox) ) plan%cellBox = cellBox
 
         !::Pad to at least 2n-1 along each axis, so offsets from -(n-1) to n-1 fit without wrapping
         !::around, and from there up to the next size that the FFT is fast for. This is 2n when n
@@ -414,19 +428,115 @@ module DemagConvolution
 
         if ( associated(plan%fft) ) status = DftiFreeDescriptor( plan%fft )
         if ( allocated(plan%Kxx) ) deallocate( plan%Kxx, plan%Kxy, plan%Kxz, plan%Kyy, plan%Kyz, plan%Kzz )
+        if ( allocated(plan%cellBox) ) deallocate( plan%cellBox )
 
     end subroutine freeDemagConvolution
 
 
-    ! Copies a grid vector of length n1*n2*n3 into a zero-padded complex vector of length L1*L2*L3
+    !-----------------------------------------
+    ! Finds the regular lattice of a grid of prisms that is a voxelised solid: all cells the same
+    ! axis-aligned box of size dims (to a relative 1e-9), with centres at whole multiples of dims
+    ! from the lowest centre along each axis (to 1e-6 of a cell). The cells are then the occupied
+    ! sites of a box of n(1) x n(2) x n(3) sites; a lattice of a larger spacing (cells that do not
+    ! touch) is a box with more empty sites.
+    ! @param[in] pts, the centre of every cell (ncell x 3)
+    ! @param[in] abc, the side lengths of every cell (ncell x 3)
+    ! @param[out] n, the number of lattice sites of the bounding box along x, y and z
+    ! @param[out] dims, the cell size along x, y and z
+    ! @param[out] cellBox, the box index i + (j-1)*n(1) + (k-1)*n(1)*n(2) of every cell
+    ! @param[out] status, 0 when the grid is a voxelised solid, otherwise 1 and msg says why
+    ! @param[out] msg, the reason, under 80 characters
+    !-----------------------------------------
+    subroutine findVoxelLattice( pts, abc, n, dims, cellBox, status, msg )
+    real(real64),intent(in),dimension(:,:) :: pts, abc
+    integer,intent(out),dimension(3) :: n
+    real(real64),intent(out),dimension(3) :: dims
+    integer,allocatable,intent(out),dimension(:) :: cellBox
+    integer,intent(out) :: status
+    character(len=*),intent(out) :: msg
+    real(real64),parameter :: sizeTol = 1.0e-9_real64    ! Relative difference of the cell sizes accepted
+    real(real64),parameter :: siteTol = 1.0e-6_real64    ! Distance from a lattice site accepted, in cells
+    integer :: ncell, c, k
+    integer,allocatable,dimension(:,:) :: site
+    logical,allocatable,dimension(:) :: taken
+    real(real64) :: lo(3), q, nbox
+
+        status = 1
+        msg = ''
+        n = 0
+        ncell = size( pts, 1 )
+        if ( ncell .lt. 1 .or. size( abc, 1 ) .ne. ncell ) then
+            msg = 'the grid has no cells, or grid_pts and grid_abc differ in length'
+            return
+        endif
+        dims = abc(1,:)
+        if ( any( dims .le. 0.0_real64 ) ) then
+            msg = 'a cell has a side length that is not positive'
+            return
+        endif
+        do k = 1, 3
+            if ( any( abs( abc(:,k) - dims(k) ) .gt. sizeTol * dims(k) ) ) then
+                msg = 'the cells are not all the same size'
+                return
+            endif
+        enddo
+
+        !::Lattice coordinates of every cell, from the lowest centre along each axis
+        allocate( site(ncell,3) )
+        lo = minval( pts, dim=1 )
+        do k = 1, 3
+            do c = 1, ncell
+                q = ( pts(c,k) - lo(k) ) / dims(k)
+                site(c,k) = nint( q )
+                if ( abs( q - site(c,k) ) .gt. siteTol ) then
+                    msg = 'the cell centres are not on one lattice of the cell size'
+                    return
+                endif
+            enddo
+            n(k) = maxval( site(:,k) ) + 1
+        enddo
+        nbox = real( n(1), real64 ) * n(2) * n(3)
+        if ( nbox .ge. real( huge( 1 ), real64 ) ) then
+            msg = 'the bounding box of the cells has too many lattice sites'
+            n = 0
+            return
+        endif
+
+        !::Box index of every cell; two cells on one site would overlap
+        allocate( cellBox(ncell), taken(n(1)*n(2)*n(3)) )
+        taken = .false.
+        do c = 1, ncell
+            cellBox(c) = 1 + site(c,1) + n(1) * ( site(c,2) + n(2) * site(c,3) )
+            if ( taken(cellBox(c)) ) then
+                msg = 'two cells have the same centre'
+                deallocate( cellBox )
+                n = 0
+                return
+            endif
+            taken(cellBox(c)) = .true.
+        enddo
+        status = 0
+
+    end subroutine findVoxelLattice
+
+
+    ! Copies a grid vector of length n1*n2*n3 (or one entry per cell of cellBox) into a zero-padded
+    ! complex vector of length L1*L2*L3
     subroutine pad( plan, x, xp )
     type(DemagConvolutionPlan),intent(in) :: plan
     real(real64),intent(in),dimension(:) :: x
     complex(real64),allocatable,intent(out),dimension(:) :: xp
-    integer :: j, k
+    integer :: j, k, c
 
         allocate( xp(product(plan%L)) )
         xp = 0
+        if ( allocated(plan%cellBox) ) then
+            !Scatter the cells into the box; the empty sites stay zero
+            do c = 1, size(plan%cellBox)
+                xp( paddedIndex( plan, plan%cellBox(c) ) ) = x(c)
+            enddo
+            return
+        endif
         do k = 0, plan%n(3)-1
             do j = 0, plan%n(2)-1
                 xp( 1 + plan%L(1)*(j + plan%L(2)*k) : plan%n(1) + plan%L(1)*(j + plan%L(2)*k) ) = &
@@ -442,8 +552,15 @@ module DemagConvolution
     type(DemagConvolutionPlan),intent(in) :: plan
     complex(real64),intent(in),dimension(:) :: xp
     real(real64),intent(out),dimension(:) :: x
-    integer :: j, k
+    integer :: j, k, c
 
+        if ( allocated(plan%cellBox) ) then
+            !Gather the cells from the box
+            do c = 1, size(plan%cellBox)
+                x(c) = real( xp( paddedIndex( plan, plan%cellBox(c) ) ) )
+            enddo
+            return
+        endif
         do k = 0, plan%n(3)-1
             do j = 0, plan%n(2)-1
                 x( 1 + plan%n(1)*(j + plan%n(2)*k) : plan%n(1)*(1 + j + plan%n(2)*k) ) = &
@@ -452,6 +569,20 @@ module DemagConvolution
         enddo
 
     end subroutine unpad
+
+
+    ! Index in the padded grid of the box cell b (both counted from 1, x fastest)
+    pure function paddedIndex( plan, b ) result( p )
+    type(DemagConvolutionPlan),intent(in) :: plan
+    integer,intent(in) :: b
+    integer :: p, i, j, k
+
+        i = mod( b - 1, plan%n(1) )
+        j = mod( ( b - 1 ) / plan%n(1), plan%n(2) )
+        k = ( b - 1 ) / ( plan%n(1) * plan%n(2) )
+        p = 1 + i + plan%L(1) * ( j + plan%L(2) * k )
+
+    end function paddedIndex
 
 
     ! Smallest integer >= m whose only prime factors are 2, 3, 5 and 7. FFTs of these sizes are
