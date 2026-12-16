@@ -31,11 +31,11 @@ Running the file executes the test. ``run_test()`` returns the result as a list 
 the contract the combined suite in testMagTenseFunctions.py expects.
 """
 
+import os
 import shutil
 import subprocess
 import sys
 import textwrap
-from pathlib import Path
 
 import numpy as np
 
@@ -186,10 +186,11 @@ def _check(name: str, value: float, limit: float) -> dict:
 
 def _refusal_check() -> dict:
     """A prism grid off the lattice must stop with the lattice message, not run."""
-    src = Path(__file__).resolve().parents[3] / 'src'
-    code = textwrap.dedent(f"""
-        import sys
-        sys.path.insert(0, {str(src)!r})
+    # The subprocess gets the search path of this process, so that it imports the same magtense
+    # (the source tree or an installed wheel) and not a copy without the compiled library
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join(p for p in sys.path if p)
+    code = textwrap.dedent("""
         import numpy as np
         from magtense.micromag import MicromagProblem
         pts = np.array([[0, 0, 0], [5e-9, 0, 0], [12.5e-9, 0, 0]], dtype=float)
@@ -200,10 +201,16 @@ def _refusal_check() -> dict:
         p.run_simulation(t_end=1e-13, nt=2, fct_h_ext=lambda t: np.zeros((len(t), 3)), nt_h_ext=2)
         print('RAN_TO_THE_END')
     """)
-    out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=300)
+    out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=env,
+                         timeout=300)
     text = out.stdout + out.stderr
     refused = 'not on one lattice' in text and 'RAN_TO_THE_END' not in text
     print('  refusal output: ' + ' | '.join(line.strip() for line in text.splitlines() if 'lattice' in line))
+    if not refused:
+        # Without the lattice message the subprocess stopped for another reason: show which
+        print('  end of the subprocess output:')
+        for line in text.splitlines()[-15:]:
+            print('    ' + line)
     return _check('prisms off the lattice are refused (0 = yes)', 0.0 if refused else 1.0, 0.5)
 
 
