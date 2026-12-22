@@ -73,7 +73,10 @@ module TileCylPieceTensor
         endif
             
             
-        if ( theta1 .lt. 0 .AND. theta2 .gt. 0 ) then
+        !::The split is also needed when theta2 is exactly zero (field point in the plane of the upper
+        !::theta-face of the tile): the range is then [theta1, 0] with theta1 < 0, for which the else
+        !::branch below has the wrong sign. Hence .ge. and not .gt.
+        if ( theta1 .lt. 0 .AND. theta2 .ge. 0 ) then
             !first integrate from theta1 to zero
             val1 = int_cos_dDdx_dz_dtheta_fct( 0., z2, r1, x ) - int_cos_dDdx_dz_dtheta_fct( theta1, z2, r1, x ) - ( int_cos_dDdx_dz_dtheta_fct( 0., z1, r1, x ) - int_cos_dDdx_dz_dtheta_fct( theta1, z1, r1, x ) )
             !then integrate from zero to theta2
@@ -84,7 +87,7 @@ module TileCylPieceTensor
             
         endif
         
-        if ( theta1 .lt. 0 .AND. theta2 .gt. 0 ) then
+        if ( theta1 .lt. 0 .AND. theta2 .ge. 0 ) then
             !first integrate from theta1 to zero
             val2 = int_cos_dDdx_dz_dtheta_fct( 0., z2, r2, x ) - int_cos_dDdx_dz_dtheta_fct( theta1, z2, r2, x ) - ( int_cos_dDdx_dz_dtheta_fct( 0., z1, r2, x ) - int_cos_dDdx_dz_dtheta_fct( theta1, z1, r2, x ) )
             !then integrate from zero to theta2
@@ -209,7 +212,10 @@ module TileCylPieceTensor
         endif
             
     
-        if ( theta1 .lt. 0 .AND. theta2 .gt. 0 ) then         
+        !::The split is also needed when theta2 is exactly zero (field point in the plane of the upper
+        !::theta-face of the tile): the range is then [theta1, 0] with theta1 < 0, for which the else
+        !::branch below has the wrong sign. Hence .ge. and not .gt.
+        if ( theta1 .lt. 0 .AND. theta2 .ge. 0 ) then         
             !first integrate from theta1 to zero
             val1 = int_sin_dDdy_dz_dtheta_fct( 0., z2, r1, x ) - int_sin_dDdy_dz_dtheta_fct( theta1, z2, r1, x ) - ( int_sin_dDdy_dz_dtheta_fct( 0., z1, r1, x ) - int_sin_dDdy_dz_dtheta_fct( theta1, z1, r1, x ) )
             !then integrate from zero to theta2
@@ -220,7 +226,7 @@ module TileCylPieceTensor
             val1 = -(int_sin_dDdy_dz_dtheta_fct( theta2, z2, r1, x ) - int_sin_dDdy_dz_dtheta_fct( theta1, z2, r1, x )  - ( int_sin_dDdy_dz_dtheta_fct( theta2, z1, r1, x ) - int_sin_dDdy_dz_dtheta_fct( theta1, z1, r1, x ) ) )
         endif
         
-        if ( theta1 .lt. 0. .AND. theta2 .gt. 0. ) then        
+        if ( theta1 .lt. 0. .AND. theta2 .ge. 0. ) then        
             !first integrate from theta1 to zero
             val2 = int_sin_dDdy_dz_dtheta_fct( 0., z2, r2, x ) - int_sin_dDdy_dz_dtheta_fct( theta1, z2, r2, x ) - ( int_sin_dDdy_dz_dtheta_fct( 0., z1, r2, x ) - int_sin_dDdy_dz_dtheta_fct( theta1, z1, r2, x ) )
             !then integrate from zero to theta2

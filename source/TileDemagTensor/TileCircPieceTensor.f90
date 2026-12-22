@@ -61,7 +61,10 @@
             theta1 = theta2 - dtheta
         endif
                                                                         
-        if ( theta1 .lt. 0. .and. theta2 .gt. 0. ) then
+        !::The split is also needed when theta2 is exactly zero (field point in the plane theta = theta2):
+        !::the range is then [theta1, 0] with theta1 < 0, for which the else branch below has the wrong sign.
+        !::Hence .ge. and not .gt.
+        if ( theta1 .lt. 0. .and. theta2 .ge. 0. ) then
             !first integrate from theta1 to zero
             val = int_ddx_cos_dtheta_dz_fct( 0., z2, R, xrot ) - int_ddx_cos_dtheta_dz_fct( theta1, z2, R, xrot ) - ( int_ddx_cos_dtheta_dz_fct( 0., z1, R, xrot ) - int_ddx_cos_dtheta_dz_fct( theta1, z1, R, xrot ) )
             !then integrate from zero to theta2
@@ -170,7 +173,10 @@
         theta1 = theta2 - dtheta
     endif
                                                               
-    if ( theta1 .le. 0. .AND. theta2 .gt. 0. ) then
+    !::The split is also needed when theta2 is exactly zero (field point in the plane theta = theta2):
+    !::the range is then [theta1, 0] with theta1 < 0, for which the else branch below has the wrong sign.
+    !::Hence .ge. and not .gt.
+    if ( theta1 .le. 0. .AND. theta2 .ge. 0. ) then
         !first integrate from theta1 to zero
         val = int_ddy_sin_dtheta_dz_fct( 0., z2, R, xrot ) - int_ddy_sin_dtheta_dz_fct( theta1, z2, R, xrot ) - ( int_ddy_sin_dtheta_dz_fct( 0., z1, R, xrot ) - int_ddy_sin_dtheta_dz_fct( theta1, z1, R, xrot ) )
         !then integrate from zero to theta2
@@ -222,7 +228,10 @@
             theta1 = theta2 - dtheta
         endif
                                                              
-        if ( theta1 .lt. 0 .AND. theta2 .gt. 0. ) then
+        !::The split is also needed when theta2 is exactly zero (field point in the plane theta = theta2):
+        !::the range is then [theta1, 0] with theta1 < 0, for which the else branch below has the wrong sign.
+        !::Hence .ge. and not .gt.
+        if ( theta1 .lt. 0 .AND. theta2 .ge. 0. ) then
             !first integrate from theta1 to zero
             val = int_ddz_cos_dtheta_dz_fct( 0., z2, R, xrot ) - int_ddz_cos_dtheta_dz_fct( theta1, z2, R, xrot ) - ( int_ddz_cos_dtheta_dz_fct( 0., z1, R, xrot ) - int_ddz_cos_dtheta_dz_fct( theta1, z1, R, xrot ) )
             !then integrate from zero to theta2
