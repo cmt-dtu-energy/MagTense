@@ -1,0 +1,18 @@
+# Only the simulation code is in git. Results, notebooks, figures, run records, demag tensors, digitized
+# literature data and one-off scripts stay on each computer (see SETUP.md for what to copy between computers).
+# Everything here is ignored except the files listed below; add a new code file to this list to track it.
+/*
+!/.gitignore
+!/SETUP.md
+!/microstructure_hysteresis.py
+!/pipeline/
+
+# Inside pipeline/
+__pycache__/
+.ipynb_checkpoints/
+*.ipynb
+*.npz
+*.npy
+*.bin
+*.png
+*.log
