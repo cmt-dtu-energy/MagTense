@@ -38,6 +38,7 @@ BASE_TENSORS = {
 
 SHAPES = ("box", "ellipsoid", "pyramid", "octahedron")
 PERIODIC = ("xy", "xyz", "none")
+DEMAG = ("tensor", "fft")   # microstructure_hysteresis.py --demag
 # Which sample shapes each periodicity allows (microstructure_hysteresis.py --sample-shape)
 SAMPLE_SHAPES = {"xy": ("copies", "film"), "xyz": ("copies", "closed-circuit"), "none": ("copies",)}
 _SHORT = {"box": "box", "ellipsoid": "ell", "pyramid": "pyr", "octahedron": "octa"}
@@ -83,6 +84,9 @@ class RunConfig:
     # "closed-circuit" (3D PBC: none, bulk material in a closed circuit), "film" (2D PBC: an infinite film)
     sample_shape: str = "copies"
     solver: str = "explicit"
+    # Demag field: "tensor" (rescaled from a saved tensor in BASE_TENSORS) or "fft" (FFT convolution: no saved tensor,
+    # so any grid and cell size, but only with periodic "none")
+    demag: str = "tensor"
     # Materials
     hard_ms_t: float = 1.0
     hard_k0: float = 5e6
@@ -119,6 +123,10 @@ class RunConfig:
         if self.sample_shape not in SAMPLE_SHAPES[self.periodic]:
             raise ValueError(f"periodic {self.periodic!r} allows sample_shape {SAMPLE_SHAPES[self.periodic]}, "
                              f"got {self.sample_shape!r}")
+        if self.demag not in DEMAG:
+            raise ValueError(f"demag must be one of {DEMAG}, got {self.demag!r}")
+        if self.demag == "fft" and self.periodic != "none":
+            raise ValueError("demag 'fft' does not support periodic copies; use it with periodic 'none'")
         if self.name is None:
             object.__setattr__(self, "name", self.auto_name())
 
@@ -127,7 +135,8 @@ class RunConfig:
         return (*self.grid, float(self.cell_nm), self.n_macro if self.periodic != "none" else 0, self.periodic)
 
     def base_tensor(self):
-        return BASE_TENSORS.get(self.tensor_key())
+        """The saved tensor the run is made from; None if there is none for this grid or the run uses the FFT."""
+        return None if self.demag == "fft" else BASE_TENSORS.get(self.tensor_key())
 
     def film_n(self):
         """Mean demag factor along z of the sample, for the corrected (BH)max; None if unknown."""
@@ -178,10 +187,11 @@ class RunConfig:
             parts.append("asc")
         parts += {"xy": [], "xyz": ["pbc3d"], "none": ["nopbc"]}[self.periodic]
         parts += {"copies": [], "closed-circuit": ["cc"], "film": ["inffilm"]}[self.sample_shape]
+        parts += {"tensor": [], "fft": ["fft"]}[self.demag]
         # Settings that differ from the defaults but are not in the name above: a short hash keeps names unique
         default = RunConfig(name="_").physics()
         named = {"shape", "size", "lattice", "invert", "rotate_deg", "ascending", "hard_easy_axis_deg",
-                 "soft_easy_axis_deg", "periodic", "sample_shape"}
+                 "soft_easy_axis_deg", "periodic", "sample_shape", "demag"}
         other = {k: v for k, v in self.physics().items() if k not in named and v != default[k]}
         if other:
             if set(other) <= {"tilt_deg", "azimuth_deg"}:
@@ -219,6 +229,8 @@ class RunConfig:
             a.append("--invert")
         if self.ascending:
             a.append("--ascending")
+        if self.demag != "tensor":
+            a += ["--demag", self.demag]
         base = self.base_tensor()
         if base is not None:
             a += ["--demag-from", str(base["path"])]

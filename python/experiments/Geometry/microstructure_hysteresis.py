@@ -188,6 +188,9 @@ def inclusion_mask(Lx: float, Ly: float, Lz: float, nx: int, ny: int, nz: int, r
     return cell_centers, soft
 
 
+DEMAG_METHODS = ("tensor", "fft")   # build_problem's demag
+
+
 def build_problem(
     Lx: float,
     Ly: float,
@@ -227,6 +230,7 @@ def build_problem(
     periodic_z: bool = False,
     sample_shape: str = "copies",
     a_int: float | None = None,
+    demag: str = "tensor",
 ) -> tuple[MicromagProblem, np.ndarray, np.ndarray]:
     """Build the uniform grid with the inclusions (soft in a hard matrix unless invert).
 
@@ -244,6 +248,11 @@ def build_problem(
     Bilayer_grain_pbc.py. demag_from: a saved Bilayer_grain_pbc.py tensor of the same
     grid and PBC copies; if the rod's tensor is not in the cache yet, it is made from
     this one by rescaling (see rescale_demag_tensor) instead of being computed.
+
+    demag: "tensor" uses the dense demag tensor (computed, or from demag_cache_dir / demag_from).
+    "fft" uses MagTense's FFT convolution (demag_approx="convolution"): its kernel depends only on
+    the grid and is built in well under a second, so no tensor is stored and demag_cache_dir is not
+    used. Only without PBC: MagTense's convolution does not include the periodic copies.
 
     rotate_x_deg, rotate_y_deg, rotate_z_deg: rotate the rod about the x axis through
     the supercell centre, then about the y axis, then about the z axis; the soft cells
@@ -280,6 +289,12 @@ def build_problem(
 
     if periodic_z and not periodic_xy:
         raise ValueError("periodic_z needs periodic_xy: z is only made periodic together with x and y.")
+    if demag not in DEMAG_METHODS:
+        raise ValueError(f"demag must be one of {DEMAG_METHODS}, got {demag!r}")
+    if demag == "fft" and periodic_xy:
+        raise ValueError("demag='fft' does not support periodic copies: use it with periodic_xy=False.")
+    if demag == "fft" and demag_from is not None:
+        raise ValueError("demag='fft' uses no saved tensor: leave out demag_from.")
     if periodic_xy:
         nz_macro = n_macro if periodic_z else 0
         patch = [(2 * n_macro + 1) * Lx, (2 * n_macro + 1) * Ly, (2 * nz_macro + 1) * Lz]
@@ -299,7 +314,10 @@ def build_problem(
         pbc_kwargs = {}
 
     cache_kwargs = {}
-    if demag_cache_dir is not None:
+    if demag == "fft":
+        cache_kwargs["demag_approx"] = "convolution"
+        print("  demag field: FFT convolution, no demag tensor")
+    elif demag_cache_dir is not None:
         # The same setup description as Bilayer_grain_pbc.py, so the file names follow the same rules
         cell_extents = np.tile([Lx / nx, Ly / ny, Lz / nz], (n_cell, 1))
         hard = ~soft
@@ -441,6 +459,7 @@ def simulate_hysteresis(
     periodic_z: bool = False,        # 3D PBC: also periodic along z (needs periodic_xy)
     sample_shape: str = "copies",    # mean demag field: "copies", "closed-circuit" (3D PBC), "film" (2D PBC)
     a_int: float | None = None,      # hard/soft interface exchange [J/m]; None: harmonic mean of the A0 values
+    demag: str = "tensor",           # "tensor": dense demag tensor; "fft": FFT convolution (no PBC only)
 ) -> None:
     kx, ky, kz = lattice_counts(array_n)
     if soft_easy_axis_deg is None:
@@ -508,6 +527,7 @@ def simulate_hysteresis(
         periodic_z=periodic_z,
         sample_shape=sample_shape,
         a_int=a_int,
+        demag=demag,
     )
 
     # One branch: h_first -> h_last along field_direction.
@@ -598,6 +618,7 @@ def simulate_hysteresis(
         easy_axis_hard=ea_hard, easy_axis_soft=ea_soft,
         # hard/soft interface exchange [J/m]; NaN: the default, the harmonic mean of the A0 values
         a_int=np.nan if a_int is None else a_int,
+        demag=demag,
     )
     print(f"Saved results to: {res_path}")
 
@@ -765,6 +786,9 @@ def main() -> None:
                         help="Exchange stiffness across the faces between a hard and a soft cell [J/m]. Default: the "
                              "harmonic mean of the two A0 values (MagTense's default). E.g. 2e-12 with A0 = 1e-11 is "
                              "Wysocki & Antropov's J_int = 0.2 J_bulk; 0 decouples the phases.")
+    parser.add_argument("--demag", choices=DEMAG_METHODS, default="tensor",
+                        help="'tensor' (default): the dense demag tensor. 'fft': FFT convolution, which needs no "
+                             "tensor file; only with --no-periodic-xy.")
     args = parser.parse_args()
 
     simulate_hysteresis(
@@ -800,6 +824,7 @@ def main() -> None:
         periodic_z=args.periodic_z,
         sample_shape=args.sample_shape,
         a_int=args.a_int,
+        demag=args.demag,
     )
 
 

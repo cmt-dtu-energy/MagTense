@@ -7,7 +7,8 @@ built with microstructure_hysteresis.inclusion_mask, the function the run itself
 geometry. A run is refused if:
 - its geometry is impossible (microstructure_hysteresis raises: no cells, an inclusion that cannot be centred, cell centres on a
   surface, ...);
-- no saved demag tensor exists for its grid (it would be computed from scratch: hours to days);
+- no saved demag tensor exists for its grid (it would be computed from scratch: hours to days), unless it uses the FFT
+  (demag="fft"), which needs none;
 - another run of the campaign has the same name, or the same mask and settings (a duplicate);
 - a finished run of the same name exists with different settings (rename one of them).
 The table it prints is also written to plan.txt in the campaign folder, and the accepted runs to manifest.csv.
@@ -48,9 +49,9 @@ def run_done(folder: Path, name: str) -> bool:
 def check(cfg: RunConfig, folder: Path) -> tuple[dict, str | None]:
     """Mask statistics of a run, and the reason to refuse it (None if fine)."""
     base = cfg.base_tensor()
-    if base is None:
+    if cfg.demag == "tensor" and base is None:
         return {}, f"no saved demag tensor for grid {cfg.tensor_key()}"
-    if not Path(base["path"]).exists():
+    if base is not None and not Path(base["path"]).exists():
         return {}, f"demag tensor missing: {base['path']}"
     try:
         _, soft = microstructure_hysteresis.inclusion_mask(**cfg.mask_kwargs())
@@ -98,7 +99,7 @@ def main():
             base, film_n = cfg.base_tensor(), cfg.film_n()
             accepted.append({"name": cfg.name, "args": json.dumps(cfg.cli_args()),
                              "physics": json.dumps(cfg.physics(), default=str), "tags": json.dumps(cfg.tags),
-                             "tensor": str(base["path"]), "film_N": "" if film_n is None else film_n})
+                             "tensor": "" if base is None else str(base["path"]), "film_N": "" if film_n is None else film_n})
         else:
             status = "REFUSED"
         each = (f"{stats['incl_cells_min']}" if stats.get("incl_cells_min") == stats.get("incl_cells_max")

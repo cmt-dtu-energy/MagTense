@@ -31,6 +31,7 @@ RUNS = [RunConfig(shape="box", size=a, lattice=k, tags={"family": "cubes"})
 | `field_max_t`, `field_min_t`, `ascending` | `14`, `-14`, `False` | the branch |
 | `grid`, `cell_nm`, `n_macro`, `periodic` | `20`, `1.0`, `10`, `"xy"` | must match a saved tensor in `config.BASE_TENSORS`; `periodic` is `"xy"` (2D PBC film), `"xyz"` (3D PBC) or `"none"` |
 | `sample_shape` | `"copies"` | the mean demag field: `"copies"` keeps that of the block of copies (the film for 2D PBC, a cube-shaped sample with N = 1/3 for 3D PBC), `"closed-circuit"` (3D only) removes it (bulk in a closed circuit), `"film"` (2D only) an infinite film |
+| `demag` | `"tensor"` | `"tensor"`: rescaled from a saved tensor; `"fft"`: FFT convolution, which needs no saved tensor, so any `grid` and `cell_nm` work, but only with `periodic="none"`. Names get `_fft` |
 | materials | hard 1 T / 5 MJ/m³ / 10 pJ/m; soft 2 T / 0 / 10 pJ/m | `hard_ms_t`, `hard_k0`, `hard_a0`, `soft_ms_t`, ... |
 | `hard_easy_axis_deg` | `(0, 0)` | easy axis of the hard phase: (angle from z, azimuth from x towards y), like the field tilt |
 | `soft_easy_axis_deg` | `None` | the same for the soft phase; `None` follows the hard phase (matters only if `soft_k0` ≠ 0) |
