@@ -160,8 +160,10 @@ In the activated environment, from `python/experiments/Geometry`:
 
 ```bash
 python -m pipeline.plan pipeline/campaigns/setup_check.py
-python -m pipeline.run_queue results/campaigns/setup_check
+OMP_NUM_THREADS=16 nice -n 19 python -m pipeline.run_queue results/campaigns/setup_check
 ```
+
+(`OMP_NUM_THREADS` and `nice`: see section 7; on a machine of your own they can be left out.)
 
 Two runs, about 1 minute each. Then compare `results/campaigns/setup_check/metrics.csv` with
 `pipeline/setup_check_reference.csv` (made on the main computer) run by run (the `source` column differs: `/`
@@ -169,7 +171,9 @@ against `\`). Report the comparison to the user. Expected agreement:
 - `M_r`, `H_nuc` and `BH_max`: 1e-5 relative or better.
 - `H_c` and `H_sw`: within about 0.01 T (about 1e-3 relative). Near switching the adaptive field steps shrink to
   about 0.01 T and the magnetisation flips between two steps, so these are only defined to one field step, on any
-  computer; tiny numerical differences (GPU, order of sums) move where the last steps fall.
+  computer. Small numerical differences between the computers move where the last steps fall. It is not the thread
+  count: on the DTU workstation, repeats with and without `OMP_NUM_THREADS=16` gave identical switching fields, so
+  the cause is something that differs between the computers (GPU, compiler, operating system).
 
 If they differ more, stop and report: the build or the tensors differ from the main computer's.
 
@@ -182,8 +186,10 @@ Result on the DTU workstation (RTX 4090), relative to the reference:
 | `H_c`, `H_sw` | 1.4e-4 (0.0009 T) | 9.4e-4 (0.006 T) |
 | `BH_max` | 6e-10 | 2e-9 |
 
-So results from the two computers can be combined, but switching-field differences below about 0.01 T mean nothing.
-For the finest comparisons between closely spaced variants, run the whole set on one computer.
+Based on these two runs (one geometry, a 9 nm sphere, with 2D and 3D PBC), results from the two computers can be
+combined, but switching-field differences below about 0.01 T between them mean nothing. On one computer, repeat runs
+gave identical switching fields, so for the finest comparisons between closely spaced variants, run the whole set
+on one computer.
 
 ## 7. Running campaigns
 
@@ -193,7 +199,9 @@ environment. Use 1 job per GPU (the default): one 20³ run already fills an RTX 
 
 On a shared machine, run at low priority and limit the CPU threads (MagTense uses OpenMP, by default on every
 thread of the machine; the runs themselves are on the GPU). `OMP_NUM_THREADS` is passed on to every run the queue
-starts. 16 is a reasonable start; if runs become much slower than the setup check's minute, try more.
+starts. 16 threads was tested on the DTU workstation while another user's job kept about 40 of its 128 threads
+busy: 0.66 min of computing per setup-check run against 0.80 min with no limit (one run of each case, so roughly
+17 % faster), with identical results. Without a limit, all threads compete with the other user's job.
 
 A campaign runs for hours to days, so start it so that it survives logging out, in `screen` (or `tmux`):
 
@@ -207,7 +215,8 @@ OMP_NUM_THREADS=16 nice -n 19 python -m pipeline.run_queue results/campaigns/<NA
 # detach with Ctrl-a d; reattach with: screen -r <NAME>   (tmux: Ctrl-b d, tmux attach -t <NAME>)
 ```
 
-or with `OMP_NUM_THREADS=16 nohup nice -n 19 python -m pipeline.run_queue results/campaigns/<NAME> > results/campaigns/<NAME>/queue_console.log 2>&1 &`.
+or, after `python -m pipeline.plan pipeline/campaigns/<file>.py` (which creates the campaign folder the log goes
+into), with `OMP_NUM_THREADS=16 nohup nice -n 19 python -m pipeline.run_queue results/campaigns/<NAME> > results/campaigns/<NAME>/queue_console.log 2>&1 &`.
 Progress is in `queue.log` and `status.jsonl` in the campaign folder. To stop after the running job, create a file
 named `STOP` there. The queue is resumable: start it again to continue, e.g. after a reboot (a pending reboot
 stops everything running; ask the user whether one is planned before a campaign of several days).
