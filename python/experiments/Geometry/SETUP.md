@@ -5,8 +5,9 @@ This is a step-by-step guide for Claude Code (or a person) on a second computer 
 NVIDIA GPU; the Windows steps are in section 9. Do the steps in order and report to the user after each section.
 
 The main computer is the reference: Windows 11, RTX 3090, conda env `magtense-env-314`, MagTense built from branch
-`Emma` (develop merged 2026-12-27). The Linux build follows the Linux part of
-[`python/README.md`](../../README.md) but has not been tried for this project yet, so check each step's output.
+`Emma` (develop merged 2026-12-27). The Linux steps were first done on 2027-01-01 on a shared DTU workstation
+(Ubuntu 26.04, RTX 4090, 128 threads, no `sudo`, reached through ThinLinc); the setup check passed there. The notes
+below come from that setup. Check each step's output all the same.
 
 ## 0. Rules
 
@@ -23,17 +24,28 @@ The main computer is the reference: Windows 11, RTX 3090, conda env `magtense-en
   notebooks, figures and run records stay on each computer and must not be committed. A new code file outside
   `pipeline/` has to be added to the list in `.gitignore` before git sees it.
 - Do not edit or delete results in `results/`, including ones copied from the main computer.
+- On a machine shared with other users: never reboot it or stop other users' processes, even when a reboot would fix
+  something (tell the user instead). Run builds and campaigns with `nice -n 19`, and limit the CPU threads of
+  campaigns (section 7). Before starting a long campaign, check who else is logged in (`who`) and what runs
+  (`top`, and `nvidia-smi` if it works), and tell the user if the GPU is in use.
 
 ## 1. Check the machine
 
-- `nvidia-smi`: an NVIDIA GPU, and "CUDA Version" in its header 13.0 or higher (the build uses CUDA 13.3).
-  If it is lower, or `nvidia-smi` is missing, the driver needs installing or updating: ask the user.
+- `nvidia-smi`: an NVIDIA GPU, and "CUDA Version" in its header 13.0 or higher (the build uses CUDA 13.3; a 13.2
+  driver works). If it is lower, or there is no NVIDIA driver, ask the user.
+  `nvidia-smi` can fail with "Failed to initialize NVML: Driver/library version mismatch" after an automatic driver
+  update that waits for a reboot. The GPU usually still works: test it with
+  `python3 -c "import ctypes; l=ctypes.CDLL('libcuda.so.1'); print(l.cuInit(0))"` (prints 0 if CUDA works).
+  MagTense only checks that the `nvidia-smi` program exists, not that it runs; if it is missing altogether, MagTense
+  falls back to the CPU with a warning ("No GPU available").
 - `git --version` and `make --version` work. If not: ask the user to install them (e.g. `sudo apt install git make`).
   Compilers are not needed from the system: the conda environment brings gcc, Intel Fortran/C and CUDA.
-- `conda --version` works. If not: install Miniconda in the home folder (https://docs.conda.io/en/latest/miniconda.html).
+- `conda --version` works. If not: install Miniconda in the home folder (section 3).
+- `curl` may be missing; `wget` does the same downloads.
 - Free disk space: about 10 GB for the environment and build, 3 GB for the base tensors, plus the results
   (a 20³ run writes about 8–30 MB).
-- `tmux` (or `screen`) for runs that continue after logging out; `nohup` works too (section 7).
+- `tmux` or `screen` for runs that continue after logging out; `nohup` works too (section 7). The DTU workstation
+  had `screen` but not `tmux`.
 
 ## 2. Get the code
 
@@ -48,27 +60,52 @@ Nothing in the code depends on where the folder is.
 
 ## 3. Conda environment
 
-From the MagTense folder:
+If conda is missing, install Miniconda in the home folder, without changing the shell startup files. Compare the
+installer's `sha256sum` with the checksum listed on https://repo.anaconda.com/miniconda/ first:
 
 ```bash
-conda env create -n magtense-env-314 -f python/.build/env-314-linux.yml
+wget https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh
+sha256sum Miniconda3-latest-Linux-x86_64.sh
+bash Miniconda3-latest-Linux-x86_64.sh -b -p ~/miniconda3
+```
+
+Anaconda's own channels (`defaults`, i.e. `repo.anaconda.com/pkgs/main` and `pkgs/r`) need their terms of service
+accepted, which is the user's decision, not Claude's. They are not needed: every package of the environment comes
+from conda-forge, Intel and NVIDIA at the pinned versions. So take them out of this Miniconda's configuration and
+of a copy of the environment file:
+
+```bash
+~/miniconda3/bin/conda config --system --add channels conda-forge
+~/miniconda3/bin/conda config --system --remove channels defaults
+sed -e 's#- https://repo.anaconda.com/pkgs/main#- nodefaults#' -e '/repo.anaconda.com\/pkgs\/r/d' \
+    python/.build/env-314-linux.yml > ~/env-314-linux-nodefaults.yml
+```
+
+Then, from the MagTense folder:
+
+```bash
+source ~/miniconda3/etc/profile.d/conda.sh
+conda env create -n magtense-env-314 -f ~/env-314-linux-nodefaults.yml
 conda activate magtense-env-314
 python -m pip install scipy matplotlib ipykernel
 ```
 
-The environment includes CUDA 13.3, cuFFT (`libcufft`, `libcufft-dev`, which the build needs) and the Intel
-compilers. Main computer versions for reference: numpy 2.3.2, scipy 1.18.1, matplotlib 3.11.2.
+`conda activate` needs the `source ~/miniconda3/etc/profile.d/conda.sh` line first in every new terminal (the
+installer did not edit the startup files). The environment takes about 7 GB and includes CUDA 13.3, cuFFT
+(`libcufft`, `libcufft-dev`, which the build needs) and the Intel compilers. Versions for reference (both computers):
+numpy 2.3.2, scipy 1.18.1, matplotlib 3.11.2.
 
 ## 4. Build MagTense
 
 In the activated environment, from the MagTense folder:
 
 ```bash
-LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$LD_LIBRARY_PATH" make python USE_CUDA=1 USE_CVODE=0 USE_MATLAB=0
+LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$LD_LIBRARY_PATH" nice -n 19 make python USE_CUDA=1 USE_CVODE=0 USE_MATLAB=0
 python -m pip install -e ./python
 ```
 
-`make python` builds everything, including the CUDA part. Notes:
+`make python` builds everything, including the CUDA part (a few minutes). On the DTU workstation, importing
+`magtense` afterwards worked without `LD_LIBRARY_PATH`. Notes:
 - CVODE is not needed (the campaigns use the explicit solver).
 - The FMM library (dip-fmm, `USE_CDFMM=1`) is not needed and is not public; leave it out.
 - `USE_FMM3D` no longer exists; do not pass it.
@@ -102,7 +139,13 @@ Note the space in the folder name `3dpbc test` (quote it). The other files in th
 are not needed. A third tensor (no PBC, 30³ cells, 17.5 GB, `results/nopbc30_base_tensor/`) is only needed for
 `periodic="none"` campaigns; do not copy it unless the user asks.
 
-Check the copies with `sha256sum`; they must match:
+What worked for the DTU workstation: the user ran `scp` in PowerShell on the main computer (Windows has it built
+in; it asks for the password, so the user runs it, not Claude), copying the four files into one folder
+`~/tensors_incoming` on the workstation, which avoids the space in a remote path. Claude then checked and moved them
+into place. ThinLinc's drive sharing (`~/thindrives`) did not show up there.
+
+Check the copies with `sha256sum`; they must match. From `python/experiments/Geometry`,
+`sed -n '/^1dec9f25/,/^0342b288/p' SETUP.md | sha256sum -c -` checks all four against this list:
 
 ```
 1dec9f25fb3579be127abdf4b9f7e47a21fc6237f4add2761ec3205804c67bfe  results/rt_test/demag_cache/demag_197f80a7ff933618.bin
@@ -120,11 +163,27 @@ python -m pipeline.plan pipeline/campaigns/setup_check.py
 python -m pipeline.run_queue results/campaigns/setup_check
 ```
 
-Two runs, about 1 minute each on an RTX 3090. Then compare `results/campaigns/setup_check/metrics.csv` with
-`pipeline/setup_check_reference.csv` (made on the main computer) run by run: `M_r`, `H_nuc`, `H_c`, `H_sw` and
-`BH_max` should agree to about 1e-3 relative or better (the `source` column differs: `/` against `\`). Report the
-comparison to the user. If they differ more, stop and report: the build or the tensors differ from the main
-computer's.
+Two runs, about 1 minute each. Then compare `results/campaigns/setup_check/metrics.csv` with
+`pipeline/setup_check_reference.csv` (made on the main computer) run by run (the `source` column differs: `/`
+against `\`). Report the comparison to the user. Expected agreement:
+- `M_r`, `H_nuc` and `BH_max`: 1e-5 relative or better.
+- `H_c` and `H_sw`: within about 0.01 T (about 1e-3 relative). Near switching the adaptive field steps shrink to
+  about 0.01 T and the magnetisation flips between two steps, so these are only defined to one field step, on any
+  computer; tiny numerical differences (GPU, order of sums) move where the last steps fall.
+
+If they differ more, stop and report: the build or the tensors differ from the main computer's.
+
+Result on the DTU workstation (RTX 4090), relative to the reference:
+
+| metric | `sphere_s9` (2D PBC) | `sphere_s9_pbc3d` (3D PBC) |
+|---|---|---|
+| `M_r` | 8e-10 | 1e-10 |
+| `H_nuc` | 2e-6 | 5e-6 |
+| `H_c`, `H_sw` | 1.4e-4 (0.0009 T) | 9.4e-4 (0.006 T) |
+| `BH_max` | 6e-10 | 2e-9 |
+
+So results from the two computers can be combined, but switching-field differences below about 0.01 T mean nothing.
+For the finest comparisons between closely spaced variants, run the whole set on one computer.
 
 ## 7. Running campaigns
 
@@ -132,25 +191,34 @@ See [`pipeline/README.md`](pipeline/README.md): write a campaign file in `pipeli
 The README shows the Windows `.bat` launchers; on Linux use the `python -m` commands of section 6 in the activated
 environment. Use 1 job per GPU (the default): one 20³ run already fills an RTX 3090.
 
-A campaign runs for hours to days, so start it so that it survives logging out, e.g. in `tmux`:
+On a shared machine, run at low priority and limit the CPU threads (MagTense uses OpenMP, by default on every
+thread of the machine; the runs themselves are on the GPU). `OMP_NUM_THREADS` is passed on to every run the queue
+starts. 16 is a reasonable start; if runs become much slower than the setup check's minute, try more.
+
+A campaign runs for hours to days, so start it so that it survives logging out, in `screen` (or `tmux`):
 
 ```bash
-tmux new -s <NAME>
+screen -S <NAME>
+source ~/miniconda3/etc/profile.d/conda.sh
 conda activate magtense-env-314
-cd <MagTense>/python/experiments/Geometry
-python -m pipeline.run_queue results/campaigns/<NAME>
-# detach with Ctrl-b d; reattach with: tmux attach -t <NAME>
+cd ~/MagTense/python/experiments/Geometry
+python -m pipeline.plan pipeline/campaigns/<file>.py
+OMP_NUM_THREADS=16 nice -n 19 python -m pipeline.run_queue results/campaigns/<NAME>
+# detach with Ctrl-a d; reattach with: screen -r <NAME>   (tmux: Ctrl-b d, tmux attach -t <NAME>)
 ```
 
-or with `nohup python -m pipeline.run_queue results/campaigns/<NAME> > results/campaigns/<NAME>/queue_console.log 2>&1 &`.
+or with `OMP_NUM_THREADS=16 nohup nice -n 19 python -m pipeline.run_queue results/campaigns/<NAME> > results/campaigns/<NAME>/queue_console.log 2>&1 &`.
 Progress is in `queue.log` and `status.jsonl` in the campaign folder. To stop after the running job, create a file
-named `STOP` there. The queue is resumable: start it again to continue.
+named `STOP` there. The queue is resumable: start it again to continue, e.g. after a reboot (a pending reboot
+stops everything running; ask the user whether one is planned before a campaign of several days).
 
 ## 8. Bringing results back
 
 Nothing in `results/` is in git. To analyse runs on the main computer, copy the whole campaign folder
 `results/campaigns/<NAME>` there (the `.npz` results, logs, `metrics.csv`, `manifest.csv`, `plan.txt`,
-`status.jsonl` and `*.args.json`), e.g. with `scp -r` or a USB drive. Because each campaign has its own folder,
+`status.jsonl` and `*.args.json`). From the main computer's PowerShell, as for the tensors:
+`scp -r <user>@<host>:MagTense/python/experiments/Geometry/results/campaigns/<NAME> <main computer's Geometry folder>\results\campaigns\`
+(the user runs it, as it asks for the password). Because each campaign has its own folder,
 folders from the two computers do not overlap. Campaign files (`pipeline/campaigns/<file>.py`) are code: commit
 those, so both computers have them.
 
